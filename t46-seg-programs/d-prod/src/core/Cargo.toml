@@ -1,0 +1,20 @@
+[package]
+name = "t46-core"
+version = "0.3.4"
+edition = "2024"
+description = "fastokens 0.3.4 + segment cache (22979b9), cut to the code GLM-5.2 runs (T46)"
+license = "Apache-2.0"
+
+[lib]
+name = "fastokens"
+
+[dependencies]
+memchr = "2"
+aho-corasick = "1"
+regex-syntax = "0.8"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+thiserror = "2.0.18"
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+libc = "0.2"

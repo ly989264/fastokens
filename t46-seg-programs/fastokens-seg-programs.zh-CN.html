@@ -1,0 +1,1838 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>fastokens 切段独立程序</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;700&family=Noto+Serif+SC:wght@600;900&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<style>
+/* ================= 阅读器层 · 颜色与字体令牌 ================= */
+:root{
+  --paper:#F2F3EF; --panel:#FAFAF7; --panel2:#E6E8E2;
+  --ink:#1F2328; --ink2:#4A525A; --ink3:#78808A; --rule:#D2D6CF;
+  --pen:#34489E; --pen-soft:#DEE3F4;
+  --ok:#2F7258; --ok-soft:#DAEDE3; --warn:#94580F; --warn-soft:#F3E6D0; --err:#A2364A; --err-soft:#F3DDE2;
+  --code:#E7E9E3; --code-ink:#1F2328;
+  --y:#F6DC6E; --y-ln:#A07C00; --g:#BDE2AE; --g-ln:#3A8434; --b:#BCD7F2; --b-ln:#2D69A8; --p:#F3C2D1; --p-ln:#AE4268;
+  --shadow:0 1px 0 rgba(31,35,40,.05),0 10px 28px -14px rgba(31,35,40,.35);
+  --f-sans:"Noto Sans SC",-apple-system,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+  --f-serif:"Noto Serif SC","Songti SC","STSong","SimSun",serif;
+  --f-mono:"JetBrains Mono",ui-monospace,"SFMono-Regular",Menlo,Consolas,monospace;
+  --topbar:52px; --tocw:268px; --panelw:340px;
+  color-scheme:light;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --paper:#15181B; --panel:#1C2024; --panel2:#262B30;
+    --ink:#E4E7EA; --ink2:#B3BAC1; --ink3:#868E96; --rule:#343A40;
+    --pen:#98A9F0; --pen-soft:#28304F;
+    --ok:#7CCBA8; --ok-soft:#1F3A30; --warn:#E3B067; --warn-soft:#3D3120; --err:#EE8FA1; --err-soft:#43242B;
+    --code:#21262B; --code-ink:#E4E7EA;
+    --y:#665412; --y-ln:#E6C24A; --g:#2C5429; --g-ln:#8ED282; --b:#22446A; --b-ln:#8CBBEE; --p:#632C3F; --p-ln:#EC9AB5;
+    --shadow:0 1px 0 rgba(0,0,0,.3),0 12px 30px -12px rgba(0,0,0,.7);
+    color-scheme:dark;
+  }
+}
+:root[data-theme="dark"]{
+  --paper:#15181B; --panel:#1C2024; --panel2:#262B30;
+  --ink:#E4E7EA; --ink2:#B3BAC1; --ink3:#868E96; --rule:#343A40;
+  --pen:#98A9F0; --pen-soft:#28304F;
+  --ok:#7CCBA8; --ok-soft:#1F3A30; --warn:#E3B067; --warn-soft:#3D3120; --err:#EE8FA1; --err-soft:#43242B;
+  --code:#21262B; --code-ink:#E4E7EA;
+  --y:#665412; --y-ln:#E6C24A; --g:#2C5429; --g-ln:#8ED282; --b:#22446A; --b-ln:#8CBBEE; --p:#632C3F; --p-ln:#EC9AB5;
+  --shadow:0 1px 0 rgba(0,0,0,.3),0 12px 30px -12px rgba(0,0,0,.7);
+  color-scheme:dark;
+}
+
+/* ================= 阅读器层 · 基础 ================= */
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html{scroll-padding-top:calc(var(--topbar) + 16px)}
+body{margin:0;background:var(--paper);color:var(--ink);font-family:var(--f-sans);font-size:16.5px;line-height:1.8;-webkit-text-size-adjust:100%}
+button{font:inherit;color:inherit}
+:focus-visible{outline:2px solid var(--pen);outline-offset:2px}
+
+/* 顶栏与进度 */
+#topbar{position:fixed;top:0;left:0;right:0;height:var(--topbar);display:flex;align-items:center;gap:8px;padding:0 14px;background:var(--panel);border-bottom:1px solid var(--rule);z-index:50}
+#topbar .ttl{flex:1;min-width:0;font-family:var(--f-serif);font-weight:600;font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:0 6px}
+.tbtn{display:inline-flex;align-items:center;gap:6px;height:34px;padding:0 10px;border:1px solid var(--rule);border-radius:7px;background:var(--paper);cursor:pointer;font-size:13.5px;white-space:nowrap}
+.tbtn:hover{border-color:var(--pen)}
+.tbtn .cnt{min-width:1.7em;padding:0 .4em;border-radius:99px;background:var(--pen-soft);color:var(--pen);font-size:12px;text-align:center;line-height:1.65}
+#progress{font-variant-numeric:tabular-nums;font-weight:600;font-size:14px;color:var(--pen);min-width:3.4em;text-align:right}
+#progressbar{position:fixed;top:var(--topbar);left:0;height:2px;width:0;background:var(--pen);z-index:51}
+
+/* 目录 */
+#toc{position:fixed;top:var(--topbar);bottom:0;left:0;width:var(--tocw);overflow-y:auto;padding:16px 12px 40px 14px;border-right:1px solid var(--rule);background:var(--paper);z-index:40;transition:transform .22s ease,visibility .22s}
+body.toc-collapsed #toc{transform:translateX(-100%);visibility:hidden}
+#toc h4{margin:0 0 10px;font-family:var(--f-serif);font-size:14px;font-weight:600;color:var(--ink2);display:flex;justify-content:space-between;align-items:center}
+#toc h4 button{border:0;background:none;color:var(--pen);cursor:pointer;font-size:12px;padding:2px 4px}
+#toc ol{list-style:none;margin:0;padding:0}
+#toc .row{display:flex;align-items:flex-start;gap:2px}
+#toc .fold{flex:none;width:22px;height:26px;border:0;background:none;color:var(--ink3);cursor:pointer;font-size:10px;padding:0;transition:transform .15s}
+#toc li.open>.row .fold{transform:rotate(90deg)}
+#toc .fold.empty{visibility:hidden}
+#toc a{display:block;flex:1;text-decoration:none;color:var(--ink2);font-size:14px;line-height:1.5;padding:3px 6px;border-radius:5px}
+#toc a:hover{background:var(--panel2);color:var(--ink)}
+#toc a.active{color:var(--pen);background:var(--pen-soft);font-weight:500}
+#toc ol.l3{display:none;margin:0 0 4px 24px;border-left:1px solid var(--rule)}
+#toc li.open>ol.l3{display:block}
+#toc ol.l3 a{font-size:13px;padding:2px 8px;color:var(--ink3)}
+
+/* 标记栏 */
+#panel{position:fixed;top:var(--topbar);bottom:0;right:0;width:var(--panelw);max-width:100vw;background:var(--panel);border-left:1px solid var(--rule);z-index:40;display:flex;flex-direction:column;transition:transform .22s ease,visibility .22s}
+body:not(.panel-open) #panel{transform:translateX(100%);visibility:hidden}
+#storagebar{background:var(--warn-soft);font-size:12.5px;padding:7px 12px;border-bottom:1px solid var(--rule);line-height:1.6}
+#panel header{padding:12px 14px 10px;border-bottom:1px solid var(--rule)}
+#panel h4{margin:0;font-family:var(--f-serif);font-size:15px;font-weight:600}
+.tabs{display:flex;gap:4px;margin:9px 0 8px}
+.tabs button{flex:1;border:1px solid var(--rule);background:var(--paper);border-radius:6px;padding:2px 0;font-size:13px;cursor:pointer}
+.tabs button[aria-selected="true"]{background:var(--pen);border-color:var(--pen);color:var(--panel)}
+.tools{display:flex;flex-wrap:wrap;gap:6px}
+.tools button{border:1px solid var(--rule);background:var(--paper);border-radius:6px;padding:2px 9px;font-size:12.5px;cursor:pointer}
+.tools button:hover{border-color:var(--pen)}
+.tools button.danger:hover,.tools button.armed{border-color:var(--err);color:var(--err)}
+#panel .hint{font-size:12.5px;color:var(--ink3);line-height:1.6;margin:8px 0 0}
+#list{flex:1;overflow-y:auto;padding:10px 12px 40px}
+.card{border:1px solid var(--rule);border-left:4px solid var(--cln);background:var(--paper);border-radius:8px;padding:7px 10px 7px 9px;margin:0 0 9px;cursor:pointer}
+.card:hover,.card.focus{border-color:var(--pen);border-left-color:var(--cln)}
+.card .sec{display:flex;justify-content:space-between;gap:8px;font-size:11.5px;color:var(--ink3)}
+.card .sec .lost{color:var(--err);flex:none}
+.card .q{margin:4px 0 2px;font-size:13.5px;line-height:1.65;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.card .q span{background:var(--cbg);border-radius:2px;-webkit-box-decoration-break:clone;box-decoration-break:clone}
+.card .body{font-size:13.5px;line-height:1.6;white-space:pre-wrap;word-break:break-word;border-top:1px dashed var(--rule);padding-top:5px;margin-top:6px}
+.card .meta{display:flex;justify-content:space-between;align-items:center;font-size:11.5px;color:var(--ink3);margin-top:4px}
+.card .meta button{border:0;background:none;color:var(--pen);cursor:pointer;font-size:12px;padding:0 0 0 10px}
+.card.orphan{border-style:dashed;border-left-style:solid}
+.empty{color:var(--ink3);font-size:13.5px;line-height:1.7;padding:6px 2px}
+
+/* 标记在正文里的样子(高亮只有底色;批注加底线与 ✎) */
+:is(mark.mk,.mk-demo){color:inherit;padding:0;border-radius:2px;background:var(--mbg);-webkit-box-decoration-break:clone;box-decoration-break:clone;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+mark.mk{cursor:pointer}
+:is(mark.mk,.mk-demo,.card,.sw)[data-color="yellow"]{--mbg:var(--y);--mln:var(--y-ln);--cbg:var(--y);--cln:var(--y-ln);--swc:var(--y)}
+:is(mark.mk,.mk-demo,.card,.sw)[data-color="green"]{--mbg:var(--g);--mln:var(--g-ln);--cbg:var(--g);--cln:var(--g-ln);--swc:var(--g)}
+:is(mark.mk,.mk-demo,.card,.sw)[data-color="blue"]{--mbg:var(--b);--mln:var(--b-ln);--cbg:var(--b);--cln:var(--b-ln);--swc:var(--b)}
+:is(mark.mk,.mk-demo,.card,.sw)[data-color="pink"]{--mbg:var(--p);--mln:var(--p-ln);--cbg:var(--p);--cln:var(--p-ln);--swc:var(--p)}
+:is(mark.mk,.mk-demo).has-note{box-shadow:inset 0 -2px 0 var(--mln)}
+:is(mark.mk,.mk-demo).has-note.tail::after{content:"✎";font-size:.72em;color:var(--mln);margin-left:.12em;vertical-align:.5em;line-height:0;-webkit-user-select:none;user-select:none}
+mark.mk.flash{animation:mkflash 1.5s ease}
+@keyframes mkflash{0%,40%{outline:3px solid var(--mln);outline-offset:1px}100%{outline:3px solid transparent;outline-offset:1px}}
+
+/* 选区工具条、标记浮层、编辑框 */
+.sw{width:24px;height:24px;flex:none;border-radius:50%;padding:0;cursor:pointer;background:var(--swc);border:2px solid transparent;box-shadow:inset 0 0 0 1px rgba(0,0,0,.14)}
+.sw:hover{transform:scale(1.12)}
+.sw[aria-pressed="true"]{border-color:var(--pen)}
+#selbar{position:absolute;z-index:60;display:flex;align-items:center;gap:5px;padding:5px 6px 5px 8px;background:var(--ink);color:var(--paper);border-radius:10px;box-shadow:var(--shadow)}
+#selbar .sep{width:1px;height:20px;background:currentColor;opacity:.3;margin:0 3px}
+#selbar .txt{border:0;background:none;color:var(--paper);padding:3px 8px;border-radius:6px;cursor:pointer;font-size:13.5px;white-space:nowrap}
+#selbar .txt:hover{background:rgba(127,127,127,.3)}
+#pop{position:absolute;z-index:61;background:var(--panel);border:1px solid var(--rule);border-radius:10px;padding:8px;box-shadow:var(--shadow);width:max-content;max-width:min(320px,calc(100vw - 16px))}
+#pop .row{display:flex;align-items:center;gap:6px}
+#pop .row .lk{border:0;background:none;cursor:pointer;font-size:13px;padding:2px 6px;border-radius:5px;color:var(--pen);white-space:nowrap}
+#pop .row .lk.del{color:var(--err)}
+#pop .row .lk:hover{background:var(--panel2)}
+#pop .pnote{font-size:13px;line-height:1.6;color:var(--ink2);white-space:pre-wrap;word-break:break-word;margin-top:7px;padding-top:6px;border-top:1px dashed var(--rule);max-height:8em;overflow:auto}
+#editor{position:absolute;z-index:62;width:min(360px,calc(100vw - 16px));background:var(--panel);border:1px solid var(--rule);border-radius:10px;padding:10px;box-shadow:var(--shadow)}
+#editor .q{font-size:13px;color:var(--ink2);border-left:3px solid var(--rule);padding-left:8px;max-height:4.9em;overflow:hidden;line-height:1.6;margin-bottom:8px}
+#editor .row{display:flex;align-items:center;gap:6px;margin-bottom:8px;font-size:12.5px;color:var(--ink3)}
+#editor textarea{display:block;width:100%;min-height:96px;font:inherit;font-size:14px;line-height:1.6;background:var(--paper);color:var(--ink);border:1px solid var(--rule);border-radius:6px;padding:7px;resize:vertical}
+#editor .acts{display:flex;align-items:center;gap:8px;margin-top:8px}
+#editor .acts .spacer{flex:1}
+.btn{border:1px solid var(--rule);background:var(--paper);border-radius:7px;padding:4px 12px;cursor:pointer;font-size:13.5px}
+.btn:hover{border-color:var(--pen)}
+.btn.primary{background:var(--pen);border-color:var(--pen);color:var(--panel)}
+.btn.danger{color:var(--err)}
+
+/* 对话框与提示条 */
+#dlg{position:fixed;inset:0;background:rgba(10,12,15,.5);display:none;align-items:center;justify-content:center;padding:16px;z-index:80}
+#dlg.show{display:flex}
+#dlg .box{background:var(--panel);border:1px solid var(--rule);border-radius:12px;width:100%;max-width:760px;max-height:88vh;display:flex;flex-direction:column;box-shadow:var(--shadow)}
+#dlg h5{margin:0;padding:12px 16px;font-family:var(--f-serif);font-size:16px;font-weight:600;border-bottom:1px solid var(--rule)}
+#dlg .opts{display:flex;flex-wrap:wrap;gap:10px 20px;padding:10px 16px 0;font-size:13.5px;align-items:center}
+.seg{display:inline-flex;margin-left:6px;border:1px solid var(--rule);border-radius:7px;overflow:hidden;vertical-align:middle}
+.seg button{border:0;background:var(--paper);padding:2px 11px;cursor:pointer;font-size:13px}
+.seg button+button{border-left:1px solid var(--rule)}
+.seg button[aria-pressed="true"]{background:var(--pen);color:var(--panel)}
+#dlgtext{flex:1;min-height:280px;margin:10px 16px 0;font-family:var(--f-mono);font-size:12.5px;line-height:1.6;background:var(--code);color:var(--code-ink);border:1px solid var(--rule);border-radius:8px;padding:10px;resize:vertical}
+#dlghint{padding:8px 16px 0;font-size:13px;color:var(--ink2);line-height:1.65;min-height:1.6em}
+#dlghint.err{color:var(--err)}
+#dlg .acts{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:8px;padding:12px 16px 14px}
+#toast{position:fixed;left:50%;bottom:24px;transform:translate(-50%,8px);display:flex;align-items:center;gap:12px;background:var(--ink);color:var(--paper);padding:8px 10px 8px 14px;border-radius:9px;font-size:14px;z-index:90;opacity:0;pointer-events:none;transition:opacity .18s,transform .18s;max-width:calc(100vw - 32px)}
+#toast.show{opacity:1;pointer-events:auto;transform:translate(-50%,0)}
+#toast button{border:1px solid rgba(127,127,127,.55);background:none;color:var(--paper);border-radius:6px;padding:1px 10px;cursor:pointer;font-size:13.5px}
+
+/* 布局 */
+#wrap{padding-top:var(--topbar);margin-left:var(--tocw);transition:margin .22s ease}
+body.toc-collapsed #wrap{margin-left:0}
+body.panel-open #wrap{margin-right:var(--panelw)}
+#content{max-width:780px;margin:0 auto;padding:36px 28px 120px}
+@media (max-width:900px){
+  #wrap,body.toc-collapsed #wrap,body.panel-open #wrap{margin-left:0;margin-right:0}
+  #toc,#panel{box-shadow:var(--shadow)}
+  #content{padding:24px 18px 100px}
+}
+@media (max-width:560px){ .tbtn .lbl{display:none} #topbar{gap:6px;padding:0 8px} }
+@media (prefers-reduced-motion: reduce){ #toc,#panel,#wrap,#toast{transition:none} mark.mk.flash{animation:none;outline:2px solid var(--mln)} .sw:hover{transform:none} }
+@media print{ #topbar,#toc,#panel,#progressbar,#selbar,#pop,#editor,#dlg,#toast{display:none!important} #wrap{margin:0!important;padding:0} }
+
+/* ================= 正文排版(讲义内容,复用时可换) ================= */
+a{color:var(--pen)}
+code{font-family:var(--f-mono);font-size:.86em;background:var(--code);color:var(--code-ink);padding:.06em .35em;border-radius:4px}
+pre{background:var(--code);color:var(--code-ink);border:1px solid var(--rule);border-radius:8px;padding:12px 16px;overflow-x:auto;font-size:13px;line-height:1.65;margin:12px 0 18px}
+pre code{background:none;padding:0;font-size:inherit}
+kbd{font-family:var(--f-mono);font-size:.84em;border:1px solid var(--rule);border-bottom-width:2px;border-radius:4px;padding:0 .4em;background:var(--panel)}
+.hero h1{font-family:var(--f-serif);font-weight:900;font-size:clamp(28px,4.4vw,40px);line-height:1.3;margin:10px 0 14px}
+.lede{font-size:17.5px;color:var(--ink2);margin:0 0 22px}
+.tldr{border:1px solid var(--rule);border-left:4px solid var(--pen);background:var(--panel);border-radius:8px;padding:12px 18px 4px;margin:0 0 30px}
+.tldr h2{font-family:var(--f-serif);font-size:16px;margin:0 0 6px}
+.tldr ul{margin:0 0 8px;padding-left:1.2em}
+.tldr li{margin:0 0 8px}
+section.chap{padding-top:18px;border-top:1px solid var(--rule);margin-top:44px}
+section.chap>h2{font-family:var(--f-serif);font-weight:900;font-size:clamp(22px,3vw,28px);line-height:1.4;margin:8px 0 14px}
+section.chap>h2 .no{color:var(--pen);margin-right:.45em}
+h3{font-family:var(--f-serif);font-weight:600;font-size:19px;margin:30px 0 8px;line-height:1.5}
+p{margin:0 0 14px}
+ul,ol{padding-left:1.4em;margin:0 0 14px}
+li{margin:4px 0}
+figure.fig{margin:22px 0;padding:14px;background:var(--panel);border:1px solid var(--rule);border-radius:10px}
+figure.fig .sv{overflow-x:auto}
+figure.fig svg{display:block;width:100%;min-width:600px;height:auto;font-family:var(--f-sans)}
+figcaption{font-size:14px;color:var(--ink2);margin-top:10px;line-height:1.7}
+.tbl{overflow-x:auto;margin:14px 0 20px;border:1px solid var(--rule);border-radius:8px}
+.tbl table{min-width:640px}
+table{border-collapse:collapse;width:100%;font-size:14.5px;line-height:1.65;background:var(--panel)}
+th,td{padding:8px 11px;border-bottom:1px solid var(--rule);text-align:left;vertical-align:top}
+th{background:var(--panel2);font-weight:600;white-space:nowrap}
+tr:last-child td{border-bottom:0}
+td.nw{white-space:nowrap}
+.callout{border:1px solid var(--rule);background:var(--panel);border-radius:8px;padding:12px 16px 2px;margin:18px 0}
+.callout.warn{border-left:4px solid var(--warn)}
+.callout.alt{border-left:4px solid var(--ok)}
+.callout h4{margin:0 0 6px;font-size:15px;font-family:var(--f-serif);font-weight:600}
+details{border:1px solid var(--rule);border-radius:8px;background:var(--panel);margin:14px 0;padding:0 14px}
+details summary{cursor:pointer;padding:9px 0;font-weight:500}
+details[open] summary{border-bottom:1px solid var(--rule);margin-bottom:10px}
+.legend{background:var(--panel);border:1px solid var(--rule);border-radius:8px;padding:10px 14px;line-height:2.1}
+/* SVG 配色类 */
+.s-panel{fill:var(--panel)} .s-panel2{fill:var(--panel2)} .s-paper{fill:var(--paper)} .s-pensoft{fill:var(--pen-soft)} .s-errsoft{fill:var(--err-soft)} .s-oksoft{fill:var(--ok-soft)} .s-ink{fill:var(--ink)}
+.k-rule{stroke:var(--rule)} .k-pen{stroke:var(--pen)} .k-ink3{stroke:var(--ink3)} .k-err{stroke:var(--err)} .k-ok{stroke:var(--ok)} .k-paper{stroke:var(--paper)}
+.t-ink{fill:var(--ink)} .t-ink2{fill:var(--ink2)} .t-ink3{fill:var(--ink3)} .t-pen{fill:var(--pen)} .t-err{fill:var(--err)} .t-ok{fill:var(--ok)} .t-paper{fill:var(--paper)}
+.h-y{fill:var(--y)} .h-g{fill:var(--g)} .h-b{fill:var(--b)} .h-p{fill:var(--p)}
+.serif{font-family:var(--f-serif)} .mono{font-family:var(--f-mono)}
+svg .ar{fill:none;stroke:var(--ink3);stroke-width:1.5}
+svg .ar.dash{stroke-dasharray:5 4}
+
+/* ================= 正文排版补充(本讲义) ================= */
+code,pre,kbd,.mono,svg .mono{font-variant-ligatures:none;font-feature-settings:"liga" 0,"calt" 0}
+p code,li code,td code,figcaption code,summary code{overflow-wrap:anywhere}
+.frame{border:1px solid var(--rule);border-left:4px solid var(--pen);background:var(--panel);border-radius:8px;padding:12px 18px 4px;margin:0 0 14px}
+.frame h2{font-family:var(--f-serif);font-size:16px;margin:0 0 6px}
+.frame p{margin:0 0 10px}
+.readnote{font-size:13.5px;color:var(--ink3);margin:0 0 26px}
+.srcloc{font-size:13px;line-height:1.6;color:var(--ink3);margin:16px 0 -6px}
+pre .d-del{color:var(--err)}
+pre .d-add{color:var(--ok)}
+pre .d-gap{color:var(--ink3)}
+.eqn{display:flex;justify-content:space-between;align-items:center;gap:16px;border:1px solid var(--rule);background:var(--panel);border-radius:8px;padding:10px 14px;margin:14px 0 18px;overflow-x:auto}
+.eqn .f{font-family:var(--f-serif);font-size:15px;white-space:nowrap}
+.eqn .f i{font-style:italic}
+.eqn .n{color:var(--ink3);white-space:nowrap}
+.exbox{border:1px solid var(--rule);border-left:4px solid var(--ok);background:var(--panel);border-radius:8px;padding:10px 16px 4px;margin:18px 0}
+.exbox h4{margin:0 0 6px;font-family:var(--f-serif);font-size:15px;font-weight:600;color:var(--ok)}
+.exbox details{background:var(--paper)}
+.exbox ol{margin-bottom:10px}
+.partend{border-top:1px dashed var(--rule);padding-top:12px;margin-top:24px;font-weight:500}
+section.chap>h2 .no.word{margin-right:0}
+.k-ink2{stroke:var(--ink2)}
+svg text{font-variant-ligatures:none}
+@media (max-width:560px){ .eqn .f{font-size:13.5px} pre{font-size:12px} }
+</style>
+</head>
+<body>
+<!-- ================= 阅读器层 · 界面元素 ================= -->
+<div id="topbar" data-noanno>
+  <button class="tbtn" id="tocbtn" type="button" aria-label="折叠或展开目录" title="折叠或展开目录">☰ <span class="lbl">目录</span></button>
+  <div class="ttl" id="doctitle"></div>
+  <button class="tbtn" id="themebtn" type="button" title="切换明暗">◐ <span class="lbl">明暗</span></button>
+  <button class="tbtn" id="panelbtn" type="button" title="打开或关闭标记栏">标记 <span class="cnt" id="markcount">0</span></button>
+  <div id="progress" aria-live="off" title="阅读进度">0%</div>
+</div>
+<div id="progressbar" data-noanno></div>
+
+<nav id="toc" data-noanno aria-label="目录">
+  <h4>目录 <button id="tocall" type="button">全部展开</button></h4>
+  <ol id="toclist"></ol>
+</nav>
+
+<aside id="panel" data-noanno aria-label="标记">
+  <div id="storagebar" hidden>当前浏览器不允许本地存储，标记只保存在本次打开的页面里；关闭前请导出 JSON。</div>
+  <header>
+    <h4>我的标记</h4>
+    <div class="tabs" role="tablist">
+      <button type="button" role="tab" data-filter="all" aria-selected="true">全部 <span data-n="all">0</span></button>
+      <button type="button" role="tab" data-filter="note" aria-selected="false">批注 <span data-n="note">0</span></button>
+      <button type="button" role="tab" data-filter="hl" aria-selected="false">高亮 <span data-n="hl">0</span></button>
+    </div>
+    <div class="tools">
+      <button type="button" id="btnexport">导出</button>
+      <button type="button" id="btnimport">导入</button>
+      <button type="button" id="btnclear" class="danger">清空全部</button>
+      <input type="file" id="impfile" accept=".json,application/json" hidden>
+    </div>
+    <p class="hint">选中正文文字：点色块直接高亮，点「写批注」记录文字。点击卡片跳回原文。标记自动保存在本机浏览器里。</p>
+  </header>
+  <div id="list"></div>
+</aside>
+
+<div id="selbar" role="toolbar" aria-label="标记选中的文字" data-noanno hidden>
+  <button type="button" class="sw" data-color="yellow" title="黄色高亮（1）" aria-label="黄色高亮"></button>
+  <button type="button" class="sw" data-color="green" title="绿色高亮（2）" aria-label="绿色高亮"></button>
+  <button type="button" class="sw" data-color="blue" title="蓝色高亮（3）" aria-label="蓝色高亮"></button>
+  <button type="button" class="sw" data-color="pink" title="粉色高亮（4）" aria-label="粉色高亮"></button>
+  <span class="sep"></span>
+  <button type="button" class="txt" id="selnote" title="写批注（N）">写批注</button>
+</div>
+
+<div id="pop" role="dialog" aria-label="修改标记" data-noanno hidden>
+  <div class="row">
+    <button type="button" class="sw" data-color="yellow" aria-label="改为黄色"></button>
+    <button type="button" class="sw" data-color="green" aria-label="改为绿色"></button>
+    <button type="button" class="sw" data-color="blue" aria-label="改为蓝色"></button>
+    <button type="button" class="sw" data-color="pink" aria-label="改为粉色"></button>
+    <button type="button" class="lk" id="popnote">补写批注</button>
+    <button type="button" class="lk del" id="popdel">删除</button>
+  </div>
+  <div class="pnote" id="popbody" hidden></div>
+</div>
+
+<div id="editor" role="dialog" aria-label="编辑批注" data-noanno hidden>
+  <div class="q" id="edq"></div>
+  <div class="row">颜色
+    <button type="button" class="sw" data-color="yellow" aria-label="黄色"></button>
+    <button type="button" class="sw" data-color="green" aria-label="绿色"></button>
+    <button type="button" class="sw" data-color="blue" aria-label="蓝色"></button>
+    <button type="button" class="sw" data-color="pink" aria-label="粉色"></button>
+  </div>
+  <textarea id="edtext" placeholder="记下问题、想法或备忘。留空保存即为高亮。（Ctrl/⌘ + Enter 保存）"></textarea>
+  <div class="acts">
+    <button type="button" class="btn danger" id="eddel" hidden>删除</button>
+    <span class="spacer"></span>
+    <button type="button" class="btn" id="edcancel">取消</button>
+    <button type="button" class="btn primary" id="edsave">保存</button>
+  </div>
+</div>
+
+<div id="dlg" data-noanno role="dialog" aria-modal="true" aria-labelledby="dlgtitle">
+  <div class="box">
+    <h5 id="dlgtitle">导出</h5>
+    <div class="opts" id="dlgopts">
+      <span>格式<span class="seg" id="segfmt"><button type="button" data-v="md" aria-pressed="true">Markdown</button><button type="button" data-v="json" aria-pressed="false">JSON</button></span></span>
+      <span>范围<span class="seg" id="segscope"><button type="button" data-v="all" aria-pressed="true">全部</button><button type="button" data-v="note" aria-pressed="false">仅批注</button><button type="button" data-v="hl" aria-pressed="false">仅高亮</button></span></span>
+    </div>
+    <textarea id="dlgtext" spellcheck="false"></textarea>
+    <div id="dlghint"></div>
+    <div class="acts" id="dlgacts">
+      <button type="button" class="btn" id="dlgclose">关闭</button>
+      <button type="button" class="btn" id="dlgcopy">复制全文</button>
+      <button type="button" class="btn primary" id="dlgmain">保存为文件</button>
+    </div>
+  </div>
+</div>
+<div id="toast" data-noanno role="status"><span id="toastmsg"></span><button type="button" id="toastact" hidden></button></div>
+<!-- ================= 阅读器层结束 ================= -->
+
+
+<div id="wrap">
+<main id="content">
+<header class="hero">
+  <h1>fastokens 切段独立程序</h1>
+  <div class="frame">
+    <h2>框架</h2>
+    <p>全篇回答一个问题：怎样把 fastokens 一次编码中的一段放进一个独立进程测量，并保证测到的仍是原来那段代码的行为。全篇分三部分，逐层递进：被测的段（第 1 部分，图 1 中的 A–H 段与四个程序的截取范围）→ 程序的构成（第 2 部分，拷贝的代码、驱动与测试数据）→ 运行与核对（第 3 部分，两种运行方式与结果、性能、目标段占比三项核对）。截取的段决定拷贝哪些代码，拷贝时的改动决定要核对哪些偏离。</p>
+  </div>
+  <p class="readnote">选中正文文字可以高亮或写批注，标记保存在本机浏览器中，并列在右侧的标记栏里。</p>
+</header>
+
+<section class="chap" id="s1" data-title="1 被测的段">
+<h2><span class="no">1</span>被测的段</h2>
+<p>第 1 部分确定测量对象：一次编码分成哪几段，GLM-5.2 走其中哪条路径，四个程序各截取哪一段，以及一个进程为什么只测一段。</p>
+
+<h3 id="s1-1">1.1 一次编码的流水线与 A–H 段</h3>
+<p>本节给出全篇的核心对象图 1。fastokens 是一个读取 <code>tokenizer.json</code> 的分词库，Python 程序经它的扩展模块调用它：<code>tok.encode(s)</code> 把一个字符串编码成一个 <code>Encoding</code> 对象，读取 <code>Encoding.ids</code> 得到 token id 的 Python 列表。测量工具包 <code>fastokens-034-cell-kit</code>（下称 cell 包）把这一过程按代码的职责切成 A–H 八段，本页说的段都指这八段之一。cell 包还为若干段各写了一个测量单元，称为 cell：每个 cell 是一个新进程，在测量窗口里只做一件事，使目标段占这个进程的绝大部分 CPU 时间。测量窗口指进程只运行测量循环的那段时间；在它之前，进程先经过读输入、建分词器的设置阶段和把测量操作先做一遍的预热阶段，三者在进程中的位置见 1.4 节。</p>
+<p>编码处理的对象依次如下。<b>附加 token</b>（added token）是 <code>tokenizer.json</code> 的 <code>added_tokens</code> 中列出的字符串，例如对话模板的控制符 <code>&lt;|user|&gt;</code>；编码时它们按原文整体匹配，直接换成各自的 id，不参与分词。GLM-5.2 有 36 个附加 token。相邻附加 token 之间的普通文本称为<b>文本段</b>；附加 token 切分输出的每一项，即一个附加 token 或一个文本段，称为一个<b>切分片段</b>。<b>扫描器</b>（scanner）是 fastokens 手写的预分词器，它不经正则引擎，直接在 UTF-8 字节上复现预分词正则给出的边界，把文本段切成<b>预分词单元</b>（pretoken）。<b>BPE</b>（byte pair encoding，字节对编码）按合并规则的优先级把每个预分词单元的字节逐步合并成词表中的 token，输出它们的 id。<b>结果数组</b>指与 id 一同产生的 <code>type_ids</code> 和 <code>special_tokens_mask</code>，每个 token 在两个数组里各占 4 字节；<b>结果列表</b>指 <code>Encoding.ids</code> 返回的 Python 整数列表。<b>段缓存</b>（segment cache）以文本段的原文为键保存它的 id，C、E 两段只在段缓存打开时出现。</p>
+<div class="tbl"><table>
+<thead><tr><th>段</th><th>名称</th><th>内容</th></tr></thead>
+<tbody>
+<tr><td>A</td><td class="nw">入口与字符串</td><td>Python 调用进入、取输入的 UTF-8、<code>encode_pipeline</code> 自身、建结果数组、截断与后处理、建 <code>Encoding</code> 对象</td></tr>
+<tr><td>B</td><td class="nw">附加 token 切分</td><td>找出附加 token 的位置，把输入切成附加 token 与文本段</td></tr>
+<tr><td>C</td><td class="nw">命中路径</td><td>段缓存的指纹与查找、原文比对、拷出 id</td></tr>
+<tr><td>D</td><td class="nw">未命中的分词</td><td>扫描器与 BPE</td></tr>
+<tr><td>E</td><td class="nw">未命中的写入</td><td>段缓存的写入、换代、丢弃旧代</td></tr>
+<tr><td>F</td><td class="nw">结果列表</td><td>建 <code>Encoding.ids</code> 的 Python 列表，以及释放它</td></tr>
+<tr><td>G</td><td class="nw">线程池</td><td>长输入分块后交给工作线程；本页的程序都关闭线程池，不测这一段</td></tr>
+<tr><td>H</td><td class="nw">编码外</td><td>编码调用以外的工作：解释器、驱动循环、释放 <code>Encoding</code> 对象</td></tr>
+</tbody></table></div>
+<p>图 1 把 GLM-5.2 的一次 <code>encode</code> 和随后一次读取 <code>.ids</code> 画成一条流水线，每个方框标出段名和该段的入口函数，下方的括号标出四个程序各自截取的范围。</p>
+
+<figure class="fig">
+<div class="sv"><svg viewBox="0 0 760 300" role="img" aria-label="一次编码的段图：A、B、逐个文本段的 D、A、F 依次排列，下方标出四个程序截取的范围">
+  <defs><marker id="f1a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="t-ink3"/></marker></defs>
+  <text x="293" y="16" text-anchor="middle" class="t-ink2" font-size="12">一次 <tspan class="mono">tok.encode(s)</tspan>：从 Python 调用到返回 <tspan class="mono">Encoding</tspan></text>
+  <path d="M16 32 V25 H570 V32" fill="none" class="k-ink3" stroke-width="1.2"/>
+  <text x="684" y="16" text-anchor="middle" class="t-ink2" font-size="12">一次 <tspan class="mono">e.ids</tspan></text>
+  <path d="M624 32 V25 H744 V32" fill="none" class="k-ink3" stroke-width="1.2"/>
+
+  <rect x="16" y="40" width="100" height="112" rx="8" class="s-panel k-ink3"/>
+  <text x="66" y="64" text-anchor="middle" class="t-pen serif" font-size="18" font-weight="700">A</text>
+  <text x="66" y="84" text-anchor="middle" class="t-ink" font-size="12.5">入口与字符串</text>
+  <text x="66" y="106" text-anchor="middle" class="t-ink2" font-size="10.5">pyo3 调用</text>
+  <text x="66" y="121" text-anchor="middle" class="t-ink2 mono" font-size="10">utf8</text>
+  <text x="66" y="136" text-anchor="middle" class="t-ink2 mono" font-size="10">encode_pipeline</text>
+  <path d="M116 96 H128" class="ar" marker-end="url(#f1a)"/>
+
+  <rect x="130" y="40" width="108" height="112" rx="8" class="s-panel k-ink3"/>
+  <text x="184" y="64" text-anchor="middle" class="t-pen serif" font-size="18" font-weight="700">B</text>
+  <text x="184" y="84" text-anchor="middle" class="t-ink" font-size="12.5">附加 token 切分</text>
+  <text x="184" y="106" text-anchor="middle" class="t-ink2 mono" font-size="10">identity_segments</text>
+  <text x="184" y="121" text-anchor="middle" class="t-ink2 mono" font-size="10">split_with_opt</text>
+  <text x="184" y="136" text-anchor="middle" class="t-ink3" font-size="10.5">Teddy 匹配</text>
+  <path d="M238 96 H250" class="ar" marker-end="url(#f1a)"/>
+
+  <rect x="252" y="40" width="206" height="112" rx="8" fill="none" class="k-rule" stroke-dasharray="4 3"/>
+  <text x="262" y="55" class="t-ink3" font-size="10.5">对每个文本段</text>
+  <rect x="262" y="61" width="186" height="22" rx="5" class="s-paper k-ink3" stroke-dasharray="5 4"/>
+  <text x="355" y="76" text-anchor="middle" class="t-ink3" font-size="11">C 命中路径（段缓存关）</text>
+  <rect x="262" y="88" width="186" height="38" rx="5" class="s-panel k-ink3"/>
+  <text x="355" y="104" text-anchor="middle" class="t-ink" font-size="12.5"><tspan class="t-pen serif" font-weight="700">D</tspan> 未命中的分词</text>
+  <text x="355" y="119" text-anchor="middle" class="t-ink2" font-size="10"><tspan class="mono">scan_text_segment</tspan> → 扫描器 + BPE</text>
+  <rect x="262" y="131" width="186" height="17" rx="5" class="s-paper k-ink3" stroke-dasharray="5 4"/>
+  <text x="355" y="143.5" text-anchor="middle" class="t-ink3" font-size="10.5">E 未命中的写入（段缓存关）</text>
+  <path d="M458 96 H470" class="ar" marker-end="url(#f1a)"/>
+
+  <rect x="472" y="40" width="98" height="112" rx="8" class="s-panel k-ink3"/>
+  <text x="521" y="64" text-anchor="middle" class="t-pen serif" font-size="18" font-weight="700">A</text>
+  <text x="521" y="84" text-anchor="middle" class="t-ink" font-size="12.5">建结果与对象</text>
+  <text x="521" y="106" text-anchor="middle" class="t-ink2 mono" font-size="10">from_ids</text>
+  <text x="521" y="121" text-anchor="middle" class="t-ink2 mono" font-size="10">from_processed</text>
+  <text x="521" y="136" text-anchor="middle" class="t-ink2 mono" font-size="10">Py::new</text>
+  <path d="M570 96 H622" class="ar" marker-end="url(#f1a)"/>
+  <text x="597" y="89" text-anchor="middle" class="t-ink2 mono" font-size="10">Encoding</text>
+
+  <rect x="624" y="40" width="120" height="112" rx="8" class="s-panel k-ink3"/>
+  <text x="684" y="64" text-anchor="middle" class="t-pen serif" font-size="18" font-weight="700">F</text>
+  <text x="684" y="84" text-anchor="middle" class="t-ink" font-size="12.5">结果列表</text>
+  <text x="684" y="106" text-anchor="middle" class="t-ink2 mono" font-size="10">py_ids → u32_list</text>
+  <text x="684" y="121" text-anchor="middle" class="t-ink2 mono" font-size="10">list_dealloc</text>
+  <text x="684" y="136" text-anchor="middle" class="t-ink3" font-size="10.5">建列表、释放列表</text>
+
+  <rect x="262" y="160" width="186" height="22" rx="5" class="s-paper k-ink3" stroke-dasharray="5 4"/>
+  <text x="355" y="175" text-anchor="middle" class="t-ink3" font-size="11">G 线程池（关，不测）</text>
+  <rect x="16" y="190" width="728" height="26" rx="6" class="s-panel2"/>
+  <text x="380" y="207" text-anchor="middle" class="t-ink2" font-size="12"><tspan class="t-pen serif" font-weight="700">H</tspan> 编码外：解释器、驱动循环、释放 <tspan class="mono">Encoding</tspan> 对象</text>
+
+  <path d="M16 228 V236 H570 V228" fill="none" class="k-pen" stroke-width="1.6"/>
+  <text x="293" y="253" text-anchor="middle" class="t-pen" font-size="12.5">D-prod：A+B+D（经 Python 的整条未命中路径）</text>
+  <path d="M130 266 V274 H238 V266" fill="none" class="k-pen" stroke-width="1.6"/>
+  <text x="184" y="291" text-anchor="middle" class="t-pen" font-size="12.5">B-split：B</text>
+  <path d="M262 266 V274 H448 V266" fill="none" class="k-pen" stroke-width="1.6"/>
+  <text x="355" y="291" text-anchor="middle" class="t-pen" font-size="12.5">D-tokenize：D</text>
+  <path d="M624 266 V274 H744 V266" fill="none" class="k-pen" stroke-width="1.6"/>
+  <text x="684" y="291" text-anchor="middle" class="t-pen" font-size="12.5">F-main：F</text>
+</svg></div>
+<figcaption>图 1　一次编码的段图。上排从左到右是 GLM-5.2 的一次 <code>tok.encode(s)</code> 与随后一次 <code>e.ids</code> 依次经过的段，方框里是各段的入口函数；实线框是本页程序执行的段，虚线框是段缓存关、线程池关时不执行的段（C、E、G）；H 是编码调用以外的工作。下方的括号是四个程序测量窗口截取的范围：B-split 只含 B，D-tokenize 只含 D，D-prod 从 Python 调用到返回 <code>Encoding</code>（A+B+D），F-main 只含读取 <code>.ids</code>（F）。</figcaption>
+</figure>
+
+<div class="exbox"><h4>例 1</h4>
+<p>输入字符串为 <code>&lt;|user|&gt;你好&lt;|assistant|&gt;</code>。B 段把它切成三个切分片段：<code>Token(154827)</code>、<code>Text("你好")</code>、<code>Token(154828)</code>，其中 154827 和 154828 分别是 <code>&lt;|user|&gt;</code> 与 <code>&lt;|assistant|&gt;</code> 在 GLM-5.2 <code>tokenizer.json</code> 中的 id。D 段只处理唯一的文本段 <code>你好</code>，得到它的 id；<code>encode_pipeline</code> 按原顺序把三部分拼成整条输入的 id。附加 token 不进入 D 段，所以 B 段的工作量按切分片段计，D 段的工作量按文本段计，二者可以分开测量。</p>
+</div>
+<p>图 1 把八段排在一条流水线上：一次 <code>encode</code> 从 Python 进入后依次经过 A、B、逐个文本段的 D，再回到 A 建结果，读取 <code>.ids</code> 时进入 F。</p>
+
+<h3 id="s1-2">1.2 GLM-5.2 走的路径</h3>
+<p>1.1 节的图 1 是一般的编码流水线；本节说明 GLM-5.2 的 <code>tokenizer.json</code> 在流水线的各个分支上选定哪一支，这些选择也是第 2 部分拷贝代码的依据。</p>
+<ul>
+<li><b>没有 normalizer。</b>normalizer 是分词前对文本做的规范化，例如 Unicode NFC 或转小写。GLM-5.2 的 <code>normalizer</code> 为空，规范化是恒等变换，B 段可以直接在调用方的字符串上切分，文本段也不必另存规范化后的副本，编码因此走扫描器路径。</li>
+<li><b>附加 token 由 Teddy 匹配器切分。</b>Teddy 是 aho-corasick 1.1.4 中的 SIMD 多模式预过滤算法，aarch64 上用 NEON 实现，x86_64 上运行时选用 AVX2 或 SSSE3 实现；它一次检查多个字节，给出可能以附加 token 开头的候选位置。<code>split_with_opt</code> 对每个候选位置先查两字节与四字节过滤表，再用锚定的 Aho-Corasick 自动机找出从该位置开始的最长附加 token（<code>hits</code>），最后从左到右把命中转成切分片段（<code>segments_from_hits</code>）。</li>
+<li><b>扫描器类型为 Cl100k。</b>GLM-5.2 的预分词器是一个 <code>Split</code> 加一个 <code>ByteLevel</code>，<code>Split</code> 的正则与 cl100k 的模式相同，fastokens 因此用 Cl100k 一族的扫描器代替正则引擎。<code>bulk_starts</code> 用 SIMD 一遍算出整个文本段的预分词单元起点位图；非 ASCII 字符先转写成单字节的替代字符，并记下多字节区间，用来把位图中的位置换回字节位置。</li>
+<li><b>BPE 开启 <code>ignore_merges</code>，前面有每线程的 pretoken 缓存。</b><code>ignore_merges</code> 为真时，本身在词表里的预分词单元直接输出对应的 id，不做合并。每个线程有一个 pretoken 缓存（<code>TL_FUSED_CACHE</code>），以预分词单元的字节为键保存它的 id，第一次调用时由模型预先算好的种子表填充；此后多数预分词单元在 <code>probe_emit</code> 中直接命中，未命中的才进入 <code>process_miss</code> 与合并循环。这个缓存与段缓存无关，任何配置下都打开。</li>
+<li><b>后处理不加 token。</b>后处理器是 ByteLevel，不插入任何 token，所以每次编码的两个结果数组恒为全零。它们仍在每次 <code>encode</code> 中由 <code>ProcessedEncoding::from_ids</code> 建立，再由绑定逐个检查是否全零后丢弃（<code>from_processed</code>）；这部分工作属于 A 段。</li>
+</ul>
+<p>此外，本页的程序固定关闭线程池和段缓存，图 1 中的 C、E、G 因此画成虚线。GLM-5.2 的一次编码在图 1 上走一条确定的路径：B 段由 Teddy 切分，D 段由 Cl100k 扫描器加带 pretoken 缓存的 BPE 完成，A 段每次建两个全零结果数组，C、E、G 不执行。</p>
+
+<h3 id="s1-3">1.3 四个程序截取的范围</h3>
+<p>1.2 节确定了 GLM-5.2 在图 1 上的路径；本节说明四个程序各截取这条路径的哪一部分，即图 1 下方的四个括号。</p>
+<p>cell 包的 cell 分两种：bin cell 由 Rust 编写的测量程序 <code>segcells</code> 运行，py cell 由 Python 驱动 <code>cell_runner.py</code> 运行。本页的四个程序是其中四个 cell 的独立版本：B-split、D-tokenize 原为 bin cell，D-prod、F-main 原为 py cell。原库指 fastokens 0.3.4 加段缓存的源码（提交 <code>22979b9</code>），原 py cell 使用的轮子由它编出，原 bin cell 的二进制由它加上测量用的钩子编出。独立指程序的代码从原库拷贝进程序目录，不依赖 fastokens 库本身，四个程序之间也互不依赖。四个程序的输入都是同一组 1024 条真实请求（2.4 节）。</p>
+<div class="tbl"><table>
+<thead><tr><th>程序</th><th>测量窗口里做什么</th><th>目标段</th><th>一遍的工作量</th></tr></thead>
+<tbody>
+<tr><td class="nw">B-split</td><td>对 1024 条请求各调用一次 <code>identity_segments</code>（识别全部附加 token），得到切分片段后丢弃；不分词，不查缓存</td><td>B</td><td>849,552 个切分片段</td></tr>
+<tr><td class="nw">D-tokenize</td><td>每条请求先清空一个复用的 <code>Vec</code>；附加 token 直接写入 id，文本段调用 <code>scan_text_segment</code> 分词</td><td>D</td><td>259,595 个文本段，71,349,531 个 token</td></tr>
+<tr><td class="nw">D-prod</td><td><code>for s in units: enc(s)</code>：对 1024 条请求各调用一次 <code>Tokenizer.encode</code>，丢弃结果</td><td>A+B+D</td><td>1024 次调用</td></tr>
+<tr><td class="nw">F-main</td><td><code>for e in kept: e.ids</code>：对预热时留下的 1024 个 <code>Encoding</code> 各读取一次 <code>.ids</code> 再丢弃</td><td>F</td><td>1024 个列表，71,349,531 个元素</td></tr>
+</tbody></table></div>
+<p>四个程序的分工各有原因。B-split 测生产密度下的 B：真实请求中附加 token 之间夹着文本，经 Python 编码时这些文本必然进入 C 或 D，纯粹的 B 只能由直接调用 <code>identity_segments</code> 的程序得到。一遍的 849,552 个切分片段中，附加 token 有 589,957 个，文本段有 259,595 个，后者正是 D-tokenize 一遍处理的文本段数。D-tokenize 测纯粹的 D：每次 <code>encode</code> 都伴随 A 和 B，直接调用 <code>scan_text_segment</code> 才能把它们去掉。D-prod 保留生产形态，即经 Python 的整条未命中路径，A、B、D 同时出现，三者的比例本身是要报告的结果。F-main 在预热时把全部请求编码一遍并留下全部 <code>Encoding</code>，测量窗口里只建列表和释放列表。</p>
+<p>四个程序在图 1 上截取的范围各不相同：B-split、D-tokenize 各截取一段 Rust 代码，D-prod 截取经 Python 的 A+B+D，F-main 截取 F。</p>
+
+<h3 id="s1-4">1.4 一个进程只测一段的原理</h3>
+<p>1.3 节给出了每个程序在图 1 上的目标段；本节说明为什么要让一个进程的测量窗口只运行一段，以及怎样确认这一点。</p>
+<p>每个程序的一次运行是一个新进程，依次经过三个阶段。<b>设置阶段</b>读输入、建分词器；<b>预热阶段</b>把测量操作做一遍，并计算结果摘要（3.2 节）；之后进入<b>测量窗口</b>，只运行测量循环。测量窗口的起止由阶段文件 <code>phases.jsonl</code> 中的 <code>measure START</code> 与 <code>measure END</code> 两个标记给出，前两个阶段不计入测量。</p>
+<p><b>top-down</b> 是 CPU 的分级瓶颈计数，把处理器流水线的发射槽位按前端受限、后端受限、错误推测、退休四类累计。这类计数由 <code>perf stat -p &lt;进程号&gt;</code> 按进程累计，不带调用栈，只能描述整个进程在窗口里的行为。目标段在窗口里占绝大部分 CPU 时间时，进程的计数才能当作这一段的计数；图 1 中每个程序的括号只覆盖一段，目的正在于满足这个条件。</p>
+<p>占比用火焰图核对。火焰图由 <code>perf record --call-graph dwarf</code> 在窗口里采样得到，每个样本带完整的调用栈。cell 包的 <code>classify_cell.py</code> 按帧名把每条栈归到 A–H 中的一段，目标段样本占窗口内全部样本的比例称为<b>成分</b>。成分不低于 80% 判为<b>达标</b>；60% 到 80% 时计数要连同各段的成分一起给出；低于 60% 不采信。程序的<b>角色</b>说明计数怎样解读：B-split、D-tokenize、F-main 的角色是<b>支配</b>，成分达标时进程级计数即目标段的计数；D-prod 的角色是<b>混合</b>，目标为 A+B+D 三段，计数要连同各段的成分表一起报告。归段按帧名匹配，例如帧名含 <code>fastokens::added_tokens::</code> 的样本归 B，所以新程序必须保留原来的 crate 名和模块路径（2.2、2.3 节）。</p>
+<p>外层脚本对每个程序运行几遍：<b>计数遍</b>（默认 3 遍）只做进程级计数，<b>验证遍</b>（1 遍）只采火焰图。两类遍分开，是因为 DWARF 采栈要在每个样本处拷贝一段栈内存，会改变计数；验证遍的计数不用于分析。对一个已在运行的进程号启动 perf 称为<b>挂接</b>，两类遍都在测量窗口开始之前挂接、在窗口结束时解除挂接（3.4 节）。</p>
+<p>进程级计数不带调用栈，只有让目标段在测量窗口里占主导，计数才属于这一段；带调用栈的火焰图用来核对这一占比，二者在不同的遍里采集。</p>
+
+<p class="partend">第 1 部分的结论：被测的对象是图 1 上 GLM-5.2 一次编码中的一段，四个程序各让一段在测量窗口里占主导，并用火焰图的成分核对这一点。</p>
+
+<div class="exbox"><h4>习题 1</h4>
+<p>按图 1 列出 D-prod 测量窗口中一次 <code>enc(s)</code> 依次执行的段，并说明 C、E、G 为什么不出现。</p>
+<details><summary>解答</summary>
+<p>依次为 A（pyo3 调用、取 UTF-8、<code>encode_pipeline</code> 自身）、B（<code>identity_segments</code>）、对每个文本段的 D（<code>scan_text_segment</code>），再回到 A（<code>from_ids</code> 建两个全零结果数组、<code>from_processed</code> 检查后丢弃、建 <code>Encoding</code> 对象）。测量循环丢弃结果时释放 <code>Encoding</code>，这部分归 H。C、E 是段缓存的查找与写入，G 是线程池，D-prod 把段缓存和线程池都关闭，所以三者不出现。</p>
+</details></div>
+<div class="exbox"><h4>习题 2</h4>
+<p>判断下列说法是否成立并说明理由：验证遍的火焰图显示 B 段成分为 100% 时，B-split 在 ARM 机器上测得的 top-down 各类百分比可以直接减去它在 x86 机器上的百分比，作为 B 段在两种架构上的差别。</p>
+<details><summary>解答</summary>
+<p>不成立。成分达标只说明计数属于 B 段，不说明两台机器的计数口径相同。两种架构的 top-down 类别划分和事件定义不同，cell 包约定 top-down 只在同一台机器内比较各类别；跨机器只比较每 token 的原始计数（例如指令数、周期数）和能对应到共同名称的事件。百分比之间也不能相减，只有原始计数可以相减。</p>
+</details></div>
+</section>
+
+<section class="chap" id="s2" data-title="2 程序的构成">
+<h2><span class="no">2</span>程序的构成</h2>
+<p>第 1 部分确定了每个程序在图 1 上截取的段；第 2 部分说明程序由什么构成：按固定配置拷贝的代码（2.1 节），Rust 与 Python 两类程序的组成（2.2、2.3 节），以及共用的测试数据（2.4 节）。</p>
+
+<h3 id="s2-1">2.1 代码的拷贝规则与启动检查</h3>
+<p>本节承接 1.2 节的结论：程序只需支持 GLM-5.2 在图 1 上的那条路径，路径以外、由配置决定的代码可以删去。</p>
+<p>拷贝规则以一个固定配置为准，下文称为<b>配置 C</b>。配置 C 有三项：<code>tokenizer.json</code> 的配置与 GLM-5.2 相同（1.2 节）；运行设置固定为单线程、段缓存关、输入缓存（对整条输入按公共前缀复用 id 的缓存）关；驱动的调用参数固定为 <code>add_special_tokens=false</code>、<code>split_special_tokens=false</code>，即识别全部附加 token。按配置 C，原库中的代码分成下表三类。</p>
+<div class="tbl"><table>
+<thead><tr><th>类别</th><th>判据</th><th>例</th></tr></thead>
+<tbody>
+<tr><td class="nw">保留的窗口内代码</td><td>测量窗口里执行的函数；函数内走不走取决于输入数据或 CPU 的分支原样保留；被测工作即使结果由配置决定也保留</td><td><code>split_with_opt</code> 的 Teddy 与首字节候选两支；请求不含附加 token 时调用 <code>encode_scanned</code> 的一支；空白串跨过起点位图的一整个 64 位字且不含换行时改用多遍扫描的一支（<code>Fused::LongRun</code>）；pretoken 缓存长满清空后改查整词查找表（<code>FoldTable</code>）的一支；非 ASCII 文本的原子合并（<code>merge_with_atoms</code>）；x86_64 上 AVX-512BW、AVX2 与可移植三种扫描实现；<code>from_processed</code> 对结果数组的检查</td></tr>
+<tr><td class="nw">保留的设置阶段代码</td><td>只在设置或预热阶段执行，构造测量窗口要用的数据结构</td><td>读 <code>tokenizer.json</code>、建附加 token 匹配器、建 BPE 的词表与合并表、填充 pretoken 种子表；驱动读请求、切段与整条编码的核对</td></tr>
+<tr><td class="nw">删去的代码</td><td>由配置 C 决定、无论输入什么数据都走不到的分支；只被这些分支引用的函数；只为它们做准备或做判断的代码；从未被引用的条目</td><td>normalizer、正则 <code>Split</code> 及其编译、非扫描器流水线、段缓存、输入缓存、分块与线程池、<code>u32_list_parallel</code>、解码器、后处理器、两个 <code>daachorse</code> 自动机、<code>MergeMap</code>、<code>SharedCache</code>；tiktoken 加载、hf-hub 下载、测试模块</td></tr>
+</tbody></table></div>
+<p>判断一个分支属于哪一类，看它走不走由什么决定。由配置 C 决定的分支，无论输入什么数据都走不到，所以删去，只被它引用的函数也不拷贝，原位置不留占位的函数体（桩函数）。走不走取决于输入数据或 CPU 的分支原样保留，因为程序允许换成使用者自己的请求文件，这些分支在别的数据或别的机器上会执行。执行了、但只为删去的分支做准备或做判断的代码，随这些分支一并删去：设置阶段的例子是正则 <code>Split</code> 的编译和两个 <code>daachorse</code> 自动机，测量窗口里的例子是只为线程池做判断的 <code>prebuild_lists</code> 调用（3.3 节）。被测工作本身即使结果由配置决定也原样保留，例如 <code>from_processed</code> 对两个全零结果数组的检查。</p>
+<p>图 1 中 B 段的入口 <code>identity_segments</code> 是删分支的典型例子。原函数先检查 normalizer 在这段输入上是否为恒等变换，再处理一种两段式的附加 token 切分（<code>NormSplit</code>），最后才调用 <code>split_with_opt</code>。配置 C 下前两步都走不到，删去后返回类型也少了一层 <code>Option</code>。下面是拷贝清单附带的逐行差异，<code>-</code> 为原文，<code>+</code> 为本程序。</p>
+<p class="srcloc">b-split/COPY_DIFF.txt 中 identity_segments 的差异（原库 src/lib.rs 第 1610–1647 行 → b-split/src/core/src/lib.rs 第 139–153 行；节选）</p>
+<pre><code> fn identity_segments&lt;'a&gt;(
+<span class="d-gap">     ⋯</span>
+     policy: AddedTokenPolicy,
+<span class="d-del">-) -&gt; Option&lt;Option&lt;Vec&lt;Segment&lt;'a&gt;&gt;&gt;&gt; {</span>
+<span class="d-del">-    if let Some(n) = &amp;self.normalizer</span>
+<span class="d-del">-        &amp;&amp; !n.is_identity_on(input)</span>
+<span class="d-del">-    {</span>
+<span class="d-del">-        return None;</span>
+<span class="d-del">-    }</span>
+<span class="d-add">+) -&gt; Option&lt;Vec&lt;Segment&lt;'a&gt;&gt;&gt; {</span>
+     let skip_special = match policy {
+<span class="d-del">-        AddedTokenPolicy::None =&gt; return Some(None),</span>
+<span class="d-add">+        AddedTokenPolicy::None =&gt; return None,</span>
+         AddedTokenPolicy::All =&gt; false,
+<span class="d-gap">         ⋯</span>
+     };
+<span class="d-del">-    if let Some(ns) = &amp;self.norm_split {</span>
+<span class="d-del">-        ⋯（两段式切分，8 行）</span>
+<span class="d-del">-    }</span>
+<span class="d-del">-    Some(match &amp;self.added_tokens {</span>
+<span class="d-del">-        None =&gt; None,</span>
+<span class="d-del">-        Some(at) =&gt; at.split_with_opt(input, skip_special),</span>
+<span class="d-del">-    })</span>
+<span class="d-add">+    self.added_tokens.split_with_opt(input, skip_special)</span>
+ }</code></pre>
+<p><code>split_with_opt</code> 原有五支：没有预过滤时的全文扫描、长输入在线程池上的并行核对、整段用 Aho-Corasick 自动机查找、Teddy 候选、首字节候选。前三支由附加 token 集合和线程数决定，GLM-5.2 的 36 个附加 token 满足预过滤条件，线程池又已关闭，所以删去；Teddy 能否在当前 CPU 上建成取决于机器，所以 Teddy 与首字节候选两支都保留。</p>
+<p class="srcloc">b-split/COPY_DIFF.txt 中 split_with_opt 的差异（原库 src/added_tokens.rs 第 373–416 行 → b-split/src/core/src/added_tokens.rs 第 231–252 行；节选，注释行略去）</p>
+<pre><code> ) -&gt; Option&lt;Vec&lt;Segment&lt;'a&gt;&gt;&gt; {
+<span class="d-del">-    if !self.prefilter &amp;&amp; self.teddy.is_none() {</span>
+<span class="d-del">-        return Some(self.split_full_scan(input, skip_special));</span>
+<span class="d-del">-    }</span>
+     let n = input.len();
+<span class="d-del">-    let threads = crate::fanout::threads();</span>
+<span class="d-del">-    let hits = if n &gt;= PARALLEL_SPLIT_MIN &amp;&amp; threads &gt; 1 {</span>
+<span class="d-del">-        ⋯（按字节区间在线程池上并行核对候选，10 行）</span>
+<span class="d-del">-    } else if self.ac_scan {</span>
+<span class="d-del">-        ⋯（整段用 Aho-Corasick 自动机查找，7 行）</span>
+<span class="d-del">-    } else if let Some(t) = &amp;self.teddy {</span>
+<span class="d-add">+    let hits = if let Some(t) = &amp;self.teddy {</span>
+         self.hits(input, Self::teddy_candidates(t, input.as_bytes(), 0, n))</code></pre>
+<p>D 段的入口 <code>scan_text_segment</code> 原来按文本长度决定整段处理还是分块交给线程池；单线程时整段处理的条件恒成立，分块一支删去。它调用的 <code>Bpe::tokenize_scanned_segment</code> 没有由配置决定的分支，逐字拷贝，其中先绑定本线程的 pretoken 缓存，再用 <code>bulk_starts</code> 算出预分词单元的起点。</p>
+<p class="srcloc">b-split/COPY_DIFF.txt 中 scan_text_segment 的差异（原库 src/lib.rs 第 1781–1804 行 → b-split/src/core/src/lib.rs 第 236–247 行；节选）</p>
+<pre><code> ) -&gt; Result&lt;(), Error&gt; {
+<span class="d-del">-    if crate::pre_tokenized::scans_whole(text.len()) {</span>
+<span class="d-del">-        return self</span>
+<span class="d-del">-            .model</span>
+<span class="d-del">-            .tokenize_scanned_segment(kind, text, ids)</span>
+<span class="d-del">-            .map_err(Error::Model);</span>
+<span class="d-del">-    }</span>
+<span class="d-del">-    ⋯（分块交给线程池，9 行）</span>
+<span class="d-add">+    self.model</span>
+<span class="d-add">+        .tokenize_scanned_segment(kind, text, ids)</span>
+<span class="d-add">+        .map_err(Error::Model)</span>
+ }</code></pre>
+<p class="srcloc">d-tokenize/src/core/src/models/bpe.rs 第 3295–3349 行，Bpe::tokenize_scanned_segment（与原库 src/models/bpe.rs 第 4732–4820 行逐字相同；节选）</p>
+<pre><code>let bpe_id = self.id;
+TL_FUSED_CACHE.with(|c| {
+    let mut guard = c.borrow_mut();
+    let cache: &amp;mut PretokenCache = &amp;mut guard;
+    if cache.bpe_id != bpe_id {
+        self.bind_cache(cache);
+    }
+<span class="d-gap">    ⋯</span>
+        if let Some(bs) = crate::pre_tokenizers::scan_simd::bulk_starts(kind, seg) {
+<span class="d-gap">            ⋯（逐个预分词单元查 pretoken 缓存、未命中时合并）</span>
+            return self.probe_emit(cache, seg, &amp;chunk, out);</code></pre>
+<p>删去的代码不留桩函数，带来一个要求：如果换成一份需要被删分支的 <code>tokenizer.json</code>，程序会沿保留的分支继续执行并给出错误的 id，不会在执行到删去的位置时中止。<b>启动检查</b>把这种情况提前到设置阶段：读 <code>tokenizer.json</code> 时先核对它是否为 GLM-5.2 的配置，即没有 normalizer、截断与补齐，预分词器为 cl100k 正则的 <code>Split</code> 加 <code>ByteLevel</code>，模型为开启 <code>ignore_merges</code> 的 BPE，后处理器与解码器为 ByteLevel，附加 token 都不做单词边界匹配和左右去空白。任何一项不符，程序在设置阶段报错退出，错误信息写明本程序只含 GLM-5.2 用到的代码路径以及哪一项不符。建附加 token 匹配器和 BPE 时，还另外核对它们依赖的性质，例如预过滤条件成立。</p>
+<p class="srcloc">b-split/src/core/src/lib.rs 第 106–110 行与第 260–313 行（节选）</p>
+<pre><code>    pub fn from_json_with_options(json: Value, options: TokenizerOptions) -&gt; Result&lt;Self, Error&gt; {
+        check_glm52_config(&amp;json)?;
+        let json: TokenizerJson = serde_json::from_value(json)?;
+        Self::build_with_options(json, options)
+    }
+<span class="d-gap"></span>
+fn check_glm52_config(j: &amp;Value) -&gt; Result&lt;(), Error&gt; {
+    let bad = |what: &amp;str| Err(Error::NotGlm52(format!("{what} differs from GLM-5.2's")));
+    let null = |k: &amp;str| j.get(k).is_none_or(Value::is_null);
+    for k in ["normalizer", "truncation", "padding"] {
+        if !null(k) {
+            return bad(k);
+        }
+    }
+<span class="d-gap">    ⋯（依次核对 pre_tokenizer、model、post_processor 与 decoder、added_tokens）</span>
+    Ok(())
+}</code></pre>
+<p>拷贝以条目为单位：一个函数、类型或常量算一个条目，<code>impl</code> 块的首行（块头）也单列为一个条目。每个程序目录的 <code>COPY_LEDGER.zh-CN.md</code> 逐条记下新文件中的行号、条目名、来源文件与行号、与原文逐字比较的结果（无改动、有改动、新写、块头）和改动原因，<code>COPY_DIFF.txt</code> 给出每个有改动条目的逐行差异。以 B-split 为例，464 个条目中无改动 350 个、有改动 67 个、新写 5 个、块头 42 个，多数条目与原文逐字相同。拷贝后的库约 7,100 行（B-split 为 7,134 行），原库 <code>src/</code> 目录共 29,598 行（含测试模块）。附录 C 列出四个程序的清单摘要。</p>
+<p>按配置 C 拷贝时，由配置决定的分支连同只为它们服务的代码一并删去，取决于数据或 CPU 的分支原样保留，启动检查保证程序只在 GLM-5.2 的配置下运行。</p>
+
+<h3 id="s2-2">2.2 Rust 程序 B-split 与 D-tokenize</h3>
+<p>2.1 节确定了库的内容；本节说明 B-split 与 D-tokenize 怎样把这份库和驱动组成可执行程序，并使图 1 中的 B、D 两段在火焰图里各自成为独立的一帧。</p>
+
+<figure class="fig">
+<div class="sv"><svg viewBox="0 0 760 312" role="img" aria-label="两类程序的构成：Rust 程序由库与驱动编成可执行文件，Python 程序由库与绑定编成扩展模块，再由解释器运行驱动">
+  <defs><marker id="f2a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="t-ink3"/></marker></defs>
+  <rect x="8" y="6" width="364" height="300" rx="10" class="s-panel2"/>
+  <text x="190" y="28" text-anchor="middle" class="t-ink serif" font-size="14" font-weight="600">Rust 程序：B-split、D-tokenize</text>
+  <rect x="24" y="42" width="160" height="58" rx="7" class="s-panel k-rule"/>
+  <text x="104" y="61" text-anchor="middle" class="t-ink mono" font-size="11.5" font-weight="600">src/core/</text>
+  <text x="104" y="77" text-anchor="middle" class="t-ink" font-size="11.5">拷贝的库</text>
+  <text x="104" y="93" text-anchor="middle" class="t-ink2 mono" font-size="10">[lib] name = fastokens</text>
+  <rect x="196" y="42" width="160" height="58" rx="7" class="s-panel k-rule"/>
+  <text x="276" y="61" text-anchor="middle" class="t-ink mono" font-size="11.5" font-weight="600">src/bench/</text>
+  <text x="276" y="77" text-anchor="middle" class="t-ink" font-size="11.5">驱动</text>
+  <text x="276" y="93" text-anchor="middle" class="t-ink2" font-size="10">由 segcells.rs 删减，加 bench</text>
+  <path d="M104 100 V124" class="ar" marker-end="url(#f2a)"/>
+  <path d="M276 100 V124" class="ar" marker-end="url(#f2a)"/>
+  <text x="190" y="117" text-anchor="middle" class="t-ink3 mono" font-size="10">cargo build --release</text>
+  <rect x="24" y="126" width="332" height="38" rx="7" class="s-panel k-rule"/>
+  <text x="190" y="150" text-anchor="middle" class="t-ink" font-size="11.5"><tspan class="mono">bin/&lt;arch&gt;/b-split</tspan>：库与驱动编成的可执行文件</text>
+  <path d="M190 164 V186" class="ar" marker-end="url(#f2a)"/>
+  <text x="198" y="180" class="t-ink3" font-size="10">执行</text>
+  <rect x="24" y="188" width="332" height="36" rx="7" class="s-pensoft k-pen"/>
+  <text x="190" y="211" text-anchor="middle" class="t-ink" font-size="11.5">进程：钩子经 <tspan class="mono">black_box</tspan> 函数指针调用被测函数</text>
+  <rect x="24" y="244" width="160" height="56" rx="7" class="s-panel k-rule"/>
+  <text x="104" y="262" text-anchor="middle" class="t-ink" font-size="12" font-weight="600">直接运行</text>
+  <text x="104" y="278" text-anchor="middle" class="t-ink2 mono" font-size="10">b-split bench</text>
+  <text x="104" y="293" text-anchor="middle" class="t-ink3" font-size="10">程序自己计时</text>
+  <rect x="196" y="244" width="160" height="56" rx="7" class="s-panel k-rule"/>
+  <text x="276" y="262" text-anchor="middle" class="t-ink" font-size="12" font-weight="600">采集方式</text>
+  <text x="276" y="278" text-anchor="middle" class="t-ink2 mono" font-size="9.5">segcells/&lt;arch&gt;/segcells</text>
+  <text x="276" y="293" text-anchor="middle" class="t-ink3" font-size="10">指向上面程序的符号链接</text>
+  <path d="M104 244 V226" class="ar" marker-end="url(#f2a)"/>
+  <path d="M276 244 V226" class="ar" marker-end="url(#f2a)"/>
+
+  <rect x="388" y="6" width="364" height="300" rx="10" class="s-panel2"/>
+  <text x="570" y="28" text-anchor="middle" class="t-ink serif" font-size="14" font-weight="600">Python 程序：D-prod、F-main</text>
+  <rect x="404" y="42" width="160" height="58" rx="7" class="s-panel k-rule"/>
+  <text x="484" y="61" text-anchor="middle" class="t-ink mono" font-size="11.5" font-weight="600">src/core/</text>
+  <text x="484" y="77" text-anchor="middle" class="t-ink" font-size="11.5">拷贝的库</text>
+  <text x="484" y="93" text-anchor="middle" class="t-ink2 mono" font-size="10">[lib] name = fastokens</text>
+  <rect x="576" y="42" width="160" height="58" rx="7" class="s-panel k-rule"/>
+  <text x="656" y="61" text-anchor="middle" class="t-ink mono" font-size="11.5" font-weight="600">src/native/</text>
+  <text x="656" y="77" text-anchor="middle" class="t-ink" font-size="11.5">拷贝的绑定</text>
+  <text x="656" y="93" text-anchor="middle" class="t-ink2 mono" font-size="10">[lib] name = _native</text>
+  <path d="M484 100 V124" class="ar" marker-end="url(#f2a)"/>
+  <path d="M656 100 V124" class="ar" marker-end="url(#f2a)"/>
+  <text x="570" y="117" text-anchor="middle" class="t-ink3 mono" font-size="10">maturin build</text>
+  <rect x="404" y="126" width="332" height="38" rx="7" class="s-panel k-rule"/>
+  <text x="570" y="150" text-anchor="middle" class="t-ink" font-size="11.5"><tspan class="mono">lib/&lt;arch&gt;/_native.abi3.so</tspan>：扩展模块（abi3-py39）</text>
+  <path d="M570 164 V186" class="ar" marker-end="url(#f2a)"/>
+  <text x="578" y="180" class="t-ink3 mono" font-size="10">dlopen</text>
+  <rect x="404" y="188" width="332" height="36" rx="7" class="s-pensoft k-pen"/>
+  <text x="570" y="211" text-anchor="middle" class="t-ink" font-size="11.5">进程：<tspan class="mono">python3.11</tspan> 或 <tspan class="mono">$T46_PYTHON</tspan> 运行驱动</text>
+  <rect x="404" y="244" width="160" height="56" rx="7" class="s-panel k-rule"/>
+  <text x="484" y="262" text-anchor="middle" class="t-ink" font-size="12" font-weight="600">直接运行</text>
+  <text x="484" y="278" text-anchor="middle" class="t-ink2 mono" font-size="9.5">python3.11 d_prod.py bench</text>
+  <text x="484" y="293" text-anchor="middle" class="t-ink3" font-size="10">程序自己计时</text>
+  <rect x="576" y="244" width="160" height="56" rx="7" class="s-panel k-rule"/>
+  <text x="656" y="262" text-anchor="middle" class="t-ink" font-size="12" font-weight="600">采集方式</text>
+  <text x="656" y="278" text-anchor="middle" class="t-ink2 mono" font-size="9.5">segcells/&lt;arch&gt;/segcells</text>
+  <text x="656" y="293" text-anchor="middle" class="t-ink3" font-size="10">sh 启动器，exec 解释器</text>
+  <path d="M484 244 V226" class="ar" marker-end="url(#f2a)"/>
+  <path d="M656 244 V226" class="ar" marker-end="url(#f2a)"/>
+</svg></div>
+<figcaption>图 2　两类程序的构成。左边的 Rust 程序把拷贝的库与驱动编成一个可执行文件；右边的 Python 程序把拷贝的库与绑定编成扩展模块，由目标机的解释器运行驱动 <code>driver/d_prod.py</code>（或 <code>driver/f_main.py</code>）并加载它。最下一排是两种运行方式的入口：直接运行由程序自己计时；采集方式由 cell 包的 <code>capture_cells.sh</code> 经 <code>segcells/&lt;arch&gt;/segcells</code> 启动程序，Rust 程序这里是符号链接，Python 程序这里是用 <code>exec</code> 换成解释器的 sh 启动器。</figcaption>
+</figure>
+
+<p>两类程序的构成见图 2。程序有两种运行方式（3.1 节）：<b>直接运行</b>由程序自己计时并打印结果表；<b>采集方式</b>由 cell 包的 <code>capture_cells.sh</code> 启动程序并挂接 perf。Rust 程序的 <code>src/</code> 是一个 Cargo 工作区，含两个 crate：<code>core/</code> 是拷贝的库，<code>bench/</code> 是驱动。库的 Cargo 包名按程序另起，<code>[lib] name</code> 仍写 <code>fastokens</code>，模块路径（如 <code>fastokens::added_tokens</code>、<code>fastokens::models::bpe</code>）和类型名都不变。保留原名有两个原因：归段规则按帧名匹配（1.4 节），帧名相同，cell 包的归段脚本不用修改；新程序的火焰图也能与原 cell 的火焰图逐帧对照。库以路径依赖引入，源码就在程序目录里，不引用 crates.io 或代码仓库中的 fastokens。</p>
+<p>驱动由原 bin cell 程序 <code>segcells</code> 的源码（<code>examples/segcells.rs</code>）删减而来，只保留本程序的一种模式，另加直接运行用的 <code>bench</code> 子命令。驱动经钩子函数调用被测函数：</p>
+<p class="srcloc">b-split/src/core/src/lib.rs 第 16–27 行，钩子 __bench_identity_segments</p>
+<pre><code>pub fn __bench_identity_segments&lt;'a&gt;(
+    tok: &amp;Tokenizer,
+    input: &amp;'a str,
+) -&gt; Option&lt;Vec&lt;added_tokens::Segment&lt;'a&gt;&gt;&gt; {
+    type Split = for&lt;'t, 'i&gt; fn(
+        &amp;'t Tokenizer,
+        &amp;'i str,
+        AddedTokenPolicy,
+    ) -&gt; Option&lt;Vec&lt;added_tokens::Segment&lt;'i&gt;&gt;&gt;;
+    let f: Split = Tokenizer::identity_segments;
+    std::hint::black_box(f)(tok, input, AddedTokenPolicy::All)
+}</code></pre>
+<p><code>std::hint::black_box</code> 使编译器把函数指针当作未知值，编译期无法确定调用目标，因而不能把 <code>identity_segments</code> 内联进驱动的循环。被测函数在火焰图里保持为独立的一帧 <code>&lt;fastokens::Tokenizer&gt;::identity_segments</code>，按规则归 B。D-tokenize 的钩子 <code>__bench_scan_text_segment</code> 用同样的写法调用 <code>scan_text_segment</code>。测量循环 <code>pass_split</code>、<code>pass_tokenize</code> 本身属于驱动，归 H；D-tokenize 的循环还要把附加 token 的 id 写入结果，所以它的成分中有少量 H。</p>
+<p>设置阶段照原 cell 进行：读请求；用 <code>identity_segments</code> 切段；对 2451 个不同的文本段各编码一次；再把每条请求整条编码，核对它等于由各段 id 拼出的结果。B-split 的测量窗口不分词，算不出 id，它的结果摘要（3.2 节）取自这一步核对过的整条编码，所以 B-split 程序里也带着 D 段的代码，只在设置阶段运行。D-tokenize 的设置阶段相同，另要求预热那一遍分词的摘要等于设置阶段的结果。</p>
+<p>两个程序在编译原 cell 所用的同一个 manylinux_2_28 镜像里编译：rustc 1.98.1，cargo 默认的 release 配置（<code>opt-level=3</code>、<code>codegen-units=16</code>、不开 LTO），<code>CARGO_PROFILE_RELEASE_DEBUG=line-tables-only</code>，不 strip，不设 <code>RUSTFLAGS</code> 与 <code>target-cpu</code>。依赖的版本与原 <code>Cargo.lock</code> 相同，例如 aho-corasick 1.1.4，Teddy 的实现与原产物出自同一份 crate 源码。库与驱动分属两个 crate，与原来库 crate 加 example 程序的划分相同，跨 crate 的内联条件因此不变。</p>
+<p>Rust 程序由保留原 crate 名的库和原 bin cell 的驱动组成，被测函数经 <code>black_box</code> 函数指针调用，在火焰图里保持为图 1 中 B 段或 D 段的独立一帧。</p>
+
+<h3 id="s2-3">2.3 Python 程序 D-prod 与 F-main</h3>
+<p>2.2 节的程序不经过图 1 的 A 段，直接调用 Rust 函数；D-prod 与 F-main 的测量窗口要经过 Python，本节说明它们怎样保持与原 py cell 相同的进程结构，以及解释器版本带来的差别。</p>
+<p>原 py cell 是一个解释器进程：<code>cell_runner.py</code> 导入完整包里 fastokens 0.3.4 加段缓存的 Python 轮子，下称原轮子；完整包指 CPU 测试包 <code>dist-034-cpu-kit</code>，含流量生成链、GLM-5.2 的 <code>tokenizer.json</code> 与 fastokens 的轮子。解释器用 <code>dlopen</code> 加载其中的扩展模块 <code>_native.abi3.so</code>。D-prod 与 F-main 保持这一结构（图 2 右半），由三部分组成：从拷贝的库和绑定源码编出的 <code>_native.abi3.so</code>，由 <code>cell_runner.py</code> 删减而来的驱动，以及目标机自带的 CPython。与原 cell 相比，同一个解释器加载的是另一个 <code>.so</code>，进程结构不变，差别只来自拷贝的代码和删减后的驱动。两个程序的源码完全相同，编出的 <code>_native.abi3.so</code> 是同一个文件（sha256 相同），区别只在驱动的测量循环。</p>
+<p>绑定的 crate 名保持 <code>_native</code>，类名 <code>PyTokenizer</code>、<code>PyEncoding</code> 与函数名 <code>u32_list</code> 等都不变，理由与 2.2 节相同。D-prod 的测量窗口从图 1 的 Python 调用一直覆盖到返回 <code>Encoding</code>，入口是绑定的 <code>encode</code>，与原文逐字相同：</p>
+<p class="srcloc">d-prod/src/native/src/lib.rs 第 424–438 行，PyTokenizer::encode 的函数体（与原 python/src/lib.rs 第 1534–1567 行逐字相同）</p>
+<pre><code>let text = utf8(input)?;
+let policy = added_token_policy(split_special_tokens);
+let run = || {
+    self.read()
+        .inner
+        .encode_unpadded(&amp;text, add_special_tokens, policy)
+        .map_err(|e| e.to_string())
+};
+let processed = if text.len() &gt;= GIL_RELEASE_MIN_BYTES {
+    py.allow_threads(run)
+} else {
+    run()
+}
+.map_err(PyValueError::new_err)?;
+self.single_encoding(py, processed)</code></pre>
+<p>这段代码先由 <code>utf8</code> 取得输入的 UTF-8（A 段）；输入不短于 32 KiB 时释放 <b>GIL</b>（全局解释器锁，CPython 中同一时刻只允许一个线程执行字节码的互斥锁）；再经 <code>encode_unpadded</code> 完成 B、D 两段和结果数组的建立；最后由 <code>single_encoding</code> 检查结果数组并建 <code>Encoding</code> 对象。</p>
+<p>扩展模块用 pyo3 0.25.1 编译，开启 <code>abi3-py39</code>。<b>abi3</b> 指 CPython 的稳定 ABI：只使用受限 API（<code>Py_LIMITED_API</code>）编译的扩展模块，可以被不低于目标版本的任何 CPython 加载。<code>abi3-py39</code> 把目标版本定为 3.9，编译期条件因此是有 <code>Py_LIMITED_API</code>、没有 <code>Py_3_10</code>，与编译时用哪个解释器无关。所以同一个 <code>.so</code> 在 3.9 及以后的 CPython 上都能加载，结果摘要与版本无关；版本之间的差别只出现在运行期判断的地方，共有两处。</p>
+<p>第一处是 <code>utf8</code>。受限 API 3.9 没有借用 <code>str</code> 内部 UTF-8 缓冲的函数，绑定在运行期判断解释器版本：3.10 及以上直接调用 <code>PyUnicode_AsUTF8AndSize</code> 借用该缓冲，不复制；3.9 上走 pyo3 的通用转换，先建一个临时的 <code>bytes</code>，再复制进 Rust 的 <code>String</code>，每次调用复制两次。</p>
+<p class="srcloc">d-prod/src/native/src/lib.rs 第 48–67 行，utf8 在 abi3-py39 下编译的分支（节选）</p>
+<pre><code>    static ZERO_COPY: GILOnceCell&lt;bool&gt; = GILOnceCell::new();
+    let py = s.py();
+    if *ZERO_COPY.get_or_init(py, || py.version_info() &gt;= (3, 10)) {
+        let mut size: ffi::Py_ssize_t = 0;
+<span class="d-gap">        ⋯</span>
+        let data = unsafe { PyUnicode_AsUTF8AndSize(s.as_ptr(), &amp;mut size) };
+<span class="d-gap">        ⋯（借用 str 自己的 UTF-8 缓冲返回）</span>
+    }
+}
+s.to_cow()</code></pre>
+<p>第二处是小整数的引用计数。CPython 预先创建并共享取值不超过 256 的整数对象，称为<b>小整数</b>。F-main 的测量窗口只经过 <code>ids</code> 的 getter，它比原文少了一支：原绑定在线程池建好列表时直接交出预建的列表，线程池关闭时这一支走不到，已删去。</p>
+<p class="srcloc">d-prod/COPY_DIFF.txt 中 py_ids 的差异（原 python/src/lib.rs 第 658–664 行 → src/native/src/lib.rs 第 251–254 行）</p>
+<pre><code> fn py_ids&lt;'py&gt;(&amp;mut self, py: Python&lt;'py&gt;) -&gt; PyResult&lt;Bound&lt;'py, PyList&gt;&gt; {
+<span class="d-del">-    match self.prebuilt_ids.take() {</span>
+<span class="d-del">-        Some(list) =&gt; Ok(list.into_bound(py)),</span>
+<span class="d-del">-        None =&gt; u32_list(py, &amp;self.data.ids),</span>
+<span class="d-del">-    }</span>
+<span class="d-add">+    u32_list(py, &amp;self.data.ids)</span>
+ }</code></pre>
+<p>getter 调用 <code>u32_list</code>。<code>u32_list</code> 的快路径直接写列表的元素数组，元素取自一张预先建好的整数对象表 <code>ID_OBJECTS</code>：id 大于 256 时原地把引用计数加一，id 不超过 256 时调用 <code>Py_INCREF</code>，在受限 API 下这是对导出函数 <code>Py_IncRef</code> 的调用。3.11 的小整数照常计数，这里的加一和随后 <code>list_dealloc</code> 中的减一都会写内存；3.12 起小整数是永生对象（immortal，引用计数固定不变的对象），这两次写都不发生。源码中 <code>u32_list</code> 仍是独立函数（<code>f-main/src/native/src/lib.rs</code> 第 121–196 行，原文 <code>python/src/lib.rs</code> 第 120–198 行，删去了在线程池上建列表的一支），但新编出的 <code>.so</code> 里它已内联进 getter，原因见 3.3 节。</p>
+<p class="srcloc">f-main/src/native/src/lib.rs 第 129–164 行，u32_list 的快路径（节选）</p>
+<pre><code>if let (Some(off), false) = (list_items_offset(py), cached.is_empty()) {
+<span class="d-gap">    ⋯</span>
+        let list = ffi::PyList_New(values.len() as ffi::Py_ssize_t);
+<span class="d-gap">        ⋯</span>
+        for (i, &amp;v) in values.iter().enumerate() {
+            let item = match cached.get(v as usize) {
+                Some(&amp;o) if v &gt; 256 =&gt; {
+                    let p = o as *mut ffi::PyObject;
+                    *(p as *mut ffi::Py_ssize_t) += 1;
+                    p
+                }
+                Some(&amp;o) =&gt; {
+                    let p = o as *mut ffi::PyObject;
+                    ffi::Py_INCREF(p);
+                    p
+                }
+<span class="d-gap">                ⋯（不在表中的 id 逐个新建整数对象）</span>
+            };
+            *items.add(i) = item;
+        }</code></pre>
+<p>此外，在受限 API 3.9 下 pyo3 对 <code>encode</code> 采用 VARARGS 调用约定，参数先打包成元组再传入，这一点与解释器版本无关。采集方式下的启动器是一个 sh 脚本：</p>
+<p class="srcloc">d-prod/segcells/aarch64/segcells 第 5–6 行（x86_64 相同）</p>
+<pre><code>here=$(cd "$(dirname "$0")" &amp;&amp; pwd -P)
+exec "${T46_PYTHON:-python3.11}" "$here/../../driver/d_prod.py" "$@"</code></pre>
+<p><code>exec</code> 用解释器替换 shell 进程本身，进程号不变；驱动在导入 <code>_native</code> 之前写出进程号文件 <code>cell.pid</code>，外层脚本按这个进程号挂接 perf，与对原 py cell 相同。解释器默认是 <code>python3.11</code>，环境变量 <code>T46_PYTHON</code> 可以换成其他不低于 3.9 的 CPython；直接运行时也可以用别的解释器运行驱动。新程序与原 cell 每遍时间之差不超过 5% 这一判据（<b>保真门限</b>，3.3 节）只在 3.11 上核对过，3.9 和 3.12 上测到的工作内容与 3.11 不同。<code>measure.json</code> 和直接运行的 JSON 在 <code>loaded</code> 中记下实际解释器的版本、可执行文件路径、编译器（<code>CC</code>）和配置参数（<code>CONFIG_ARGS</code>），两台机器比较前先核对这几项。</p>
+<p>Python 程序由同一个 abi3-py39 扩展模块和各自的驱动组成，在目标机的解释器里与原 py cell 同构；解释器版本只改变 <code>utf8</code> 与小整数引用计数两处运行期行为，不改变结果摘要。</p>
+
+<h3 id="s2-4">2.4 测试数据与生成链</h3>
+<p>前三节说明了程序的代码；本节说明四个程序共用的输入，即图 1 流水线处理的字符串从哪里来，以及怎样保证它们与原 cell 的输入逐字节相同。</p>
+<p>四个程序用同一份输入：真实流量子集 <code>prod</code>。它取自完整包的流量生成链产生的渲染文件 <code>seed0.glm-5.2.prompts</code>。这个文件的每条记录是一条按 GLM-5.2 对话模板渲染好的提示，即分词器收到的字符串；记录按客户端轮流排列，开头是一条预热请求。按文件顺序读，每个客户端取前 64 条，不含预热请求，得到 1024 条请求（16 个客户端各 64 条），共 265,119,614 字节；逐条编码共得 71,349,531 个 token。</p>
+
+<figure class="fig">
+<div class="sv"><svg viewBox="0 0 760 278" role="img" aria-label="测试数据的生成链：语料 bundle 经 git clone、流量生成和模板渲染得到渲染文件，再截取 prod 子集，与解压的 tokenizer.json 一起交给四个程序">
+  <defs><marker id="f3a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="t-ink3"/></marker></defs>
+  <text x="16" y="20" class="t-ink3" font-size="11">gen-data 依次执行，每一步按参考 sha256 核对</text>
+  <rect x="16" y="32" width="140" height="64" rx="7" class="s-panel k-rule"/>
+  <text x="86" y="52" text-anchor="middle" class="t-ink" font-size="12" font-weight="600">语料 bundle</text>
+  <text x="86" y="69" text-anchor="middle" class="t-ink2 mono" font-size="10">corpus-66e634f3</text>
+  <text x="86" y="85" text-anchor="middle" class="t-ink3" font-size="10">随 gen-data 分发</text>
+  <path d="M156 64 H182" class="ar" marker-end="url(#f3a)"/>
+  <rect x="184" y="32" width="124" height="64" rx="7" class="s-panel k-rule"/>
+  <text x="246" y="52" text-anchor="middle" class="t-ink mono" font-size="11.5" font-weight="600">corpus.git</text>
+  <text x="246" y="69" text-anchor="middle" class="t-ink2 mono" font-size="10">git clone --bare</text>
+  <text x="246" y="85" text-anchor="middle" class="t-ink3" font-size="10">提交 66e634f3</text>
+  <path d="M308 64 H334" class="ar" marker-end="url(#f3a)"/>
+  <rect x="336" y="32" width="186" height="64" rx="7" class="s-panel k-rule"/>
+  <text x="429" y="52" text-anchor="middle" class="t-ink mono" font-size="11.5" font-weight="600">seed0.jsonl</text>
+  <text x="429" y="69" text-anchor="middle" class="t-ink2" font-size="10"><tspan class="mono">gen_workload.py</tspan> 生成流量</text>
+  <text x="429" y="85" text-anchor="middle" class="t-ink3 mono" font-size="10">sha256 d0d59254…</text>
+  <path d="M522 64 H548" class="ar" marker-end="url(#f3a)"/>
+  <rect x="550" y="32" width="194" height="64" rx="7" class="s-panel k-rule"/>
+  <text x="647" y="52" text-anchor="middle" class="t-ink mono" font-size="11" font-weight="600">seed0.glm-5.2.prompts</text>
+  <text x="647" y="69" text-anchor="middle" class="t-ink2" font-size="10"><tspan class="mono">render_prompts.py</tspan> 按模板渲染</text>
+  <text x="647" y="85" text-anchor="middle" class="t-ink3 mono" font-size="10">sha256 95de6fed…</text>
+
+  <path d="M647 96 V126" class="ar" marker-end="url(#f3a)"/>
+  <text x="655" y="115" class="t-ink3" font-size="10">程序读入时截取</text>
+  <rect x="550" y="128" width="194" height="76" rx="7" class="s-pensoft k-pen"/>
+  <text x="647" y="147" text-anchor="middle" class="t-ink" font-size="12" font-weight="600">prod 子集</text>
+  <text x="647" y="163" text-anchor="middle" class="t-ink2" font-size="10">每个客户端前 64 条，不含预热</text>
+  <text x="647" y="178" text-anchor="middle" class="t-ink2" font-size="10">1024 条，265,119,614 字节</text>
+  <text x="647" y="194" text-anchor="middle" class="t-ink3 mono" font-size="10">input.sha256 47d39237…</text>
+
+  <rect x="16" y="134" width="140" height="58" rx="7" class="s-panel k-rule"/>
+  <text x="86" y="156" text-anchor="middle" class="t-ink mono" font-size="10.5" font-weight="600">tokenizer.json.gz</text>
+  <text x="86" y="174" text-anchor="middle" class="t-ink3" font-size="10">随 gen-data 分发</text>
+  <path d="M156 163 H182" class="ar" marker-end="url(#f3a)"/>
+  <rect x="184" y="134" width="172" height="58" rx="7" class="s-panel k-rule"/>
+  <text x="270" y="152" text-anchor="middle" class="t-ink mono" font-size="11.5" font-weight="600">tokenizer.json</text>
+  <text x="270" y="168" text-anchor="middle" class="t-ink2" font-size="10">解压，GLM-5.2 分词器</text>
+  <text x="270" y="184" text-anchor="middle" class="t-ink3 mono" font-size="10">sha256 19e77364…</text>
+
+  <path d="M270 192 L330 224" class="ar" marker-end="url(#f3a)"/>
+  <path d="M600 204 L520 224" class="ar" marker-end="url(#f3a)"/>
+  <rect x="250" y="226" width="300" height="46" rx="7" class="s-panel k-ink3"/>
+  <text x="400" y="244" text-anchor="middle" class="t-ink" font-size="11.5">四个程序：设置阶段读入，预热时逐条编码</text>
+  <text x="400" y="262" text-anchor="middle" class="t-ink2" font-size="10.5">71,349,531 个 token，<tspan class="mono">ids_digest 2963ad02…</tspan></text>
+</svg></div>
+<figcaption>图 3　测试数据的生成链。上排由 gen-data 依次执行，每一步产出的文件都与完整包已有的参考 sha256 比较；<code>prod</code> 子集由程序读入时按规则截取，不另存文件。<code>tokenizer.json</code> 压缩后随 gen-data 分发，解压后同样按 sha256 核对。四个程序读入的是图 1 流水线的输入，逐条编码的结果由式 (2) 的摘要核对（3.2 节）。</figcaption>
+</figure>
+
+<p>子集与渲染文件都不随程序分发，随附的是生成它们的原料和程序 gen-data（图 3）。gen-data 把完整包现有的生成链逐字拷贝过来，按原参数运行：seed 0，16 个客户端，每个客户端 4 段对话，<code>compact_at</code> 为 500,000，各客户端起点错开。每生成一个文件，就与完整包已有的参考 sha256 比较，不一致即停止；gen-data 不含新写的生成逻辑。生成链只用 Python 标准库和 <code>git</code>，在 CPython 3.9 与 3.11 上生成的文件 sha256 都与参考值相同。</p>
+<p>GLM-5.2 的 <code>tokenizer.json</code>（20,217,442 字节）以 gzip 压缩后随 gen-data 带一份，解压后按 sha256 <code>19e77364…</code> 核对。输出目录默认是 gen-data 旁边的 <code>t46-data/</code>，四个程序直接运行时默认从这里读；采集方式改用完整包自己生成的流量文件和完整包里同一个 <code>tokenizer.json</code>。输出目录约 2.7 GB，目标机要留出约 3 GB 磁盘空间。</p>
+<p>四个程序的输入是由逐字拷贝的生成链重新生成、逐个文件按参考 sha256 核对过的 <code>prod</code> 子集，因此与原 cell 的输入逐字节相同。</p>
+
+<p class="partend">第 2 部分的结论：每个程序由按配置 C 拷贝、保留原帧名的代码，各自的驱动，以及与原 cell 逐字节相同的输入构成。</p>
+
+<div class="exbox"><h4>习题 3</h4>
+<p>判断下列分支在拷贝时应删去还是保留，并说明理由：(1) <code>identity_segments</code> 中 normalizer 不是恒等变换时提前返回的分支；(2) <code>encode_pipeline</code> 中请求不含附加 token 时调用 <code>encode_scanned</code> 的分支；(3) x86_64 上 CPU 不支持 AVX-512BW 时改用 AVX2 或可移植实现的分支；(4) 绑定中线程数大于 1 时在线程池上建列表的 <code>u32_list_parallel</code>。</p>
+<details><summary>解答</summary>
+<ol>
+<li>删去。GLM-5.2 没有 normalizer，这一支由配置 C 决定，任何输入都走不到；启动检查拒绝带 normalizer 的配置。</li>
+<li>保留。请求里有没有附加 token 取决于输入数据，换一份请求文件就可能执行。</li>
+<li>保留。走哪一支取决于运行程序的 CPU。</li>
+<li>删去。线程数固定为 1，由运行设置决定。</li>
+</ol>
+</details></div>
+<div class="exbox"><h4>习题 4</h4>
+<p>说明 F-main 的预热为什么要把每条请求整条编码，而不能直接用 id 构造 <code>Encoding</code>。</p>
+<details><summary>解答</summary>
+<p>有三个原因。第一，<code>u32_list</code> 的快路径要求整数对象表 <code>ID_OBJECTS</code> 非空，这张表由 <code>single_encoding</code> 调用的 <code>ensure_id_objects</code> 在第一次编码时建立；不经编码，<code>u32_list</code> 会走逐个新建整数对象的慢路径，测到的不再是原来的 F。第二，被测对象要与原 cell 相同：原 cell 窗口里读取 <code>.ids</code> 的是编码产生的 <code>Encoding</code>，其 id 数组由编码流水线分配，进程的堆也经过了整条编码的分配历史（3.3 节）。第三，结果核对要用：预热时读取 <code>.ids</code> 算出式 (2) 的摘要，与原 cell 比较，这个摘要必须来自编码的结果。另外，原绑定中从 Python 构造 <code>Encoding</code> 的入口不在执行路径上，本程序没有拷贝。</p>
+</details></div>
+<div class="exbox"><h4>实验 1</h4>
+<p>验证启动检查。</p>
+<ol>
+<li>按附录 A 运行 gen-data，在输出目录 <code>t46-data/</code> 中得到 <code>tokenizer.json</code>。</li>
+<li>复制一份并把其中的 <code>normalizer</code> 改为 NFC：<code>python3 -c "import json; j=json.load(open('t46-data/tokenizer.json')); j['normalizer']={'type':'NFC'}; json.dump(j, open('tok-nfc.json','w'))"</code>。</li>
+<li>运行 <code>b-split/bin/$(uname -m)/b-split bench --tokenizer tok-nfc.json</code>，再运行 <code>python3.11 d-prod/driver/d_prod.py bench --tokenizer tok-nfc.json</code>（直接运行的子命令见 3.1 节）。</li>
+</ol>
+<p>预期现象：两个程序都在设置阶段以非零退出码结束，不进入预热；错误信息为 <code>this program contains only the code paths GLM-5.2's tokenizer.json uses: normalizer differs from GLM-5.2's</code>，D-prod 以 <code>ValueError</code> 报出。</p>
+</div>
+</section>
+
+<section class="chap" id="s3" data-title="3 运行与核对">
+<h2><span class="no">3</span>运行与核对</h2>
+<p>第 2 部分给出了程序的构成；第 3 部分说明程序怎样运行（3.1 节），以及怎样从结果（3.2 节）、性能（3.3 节）和成分（3.4 节）三方面核对它测到的仍是原来那段代码的行为。</p>
+
+<h3 id="s3-1">3.1 两种运行方式</h3>
+<p>本节承接第 2 部分的程序构成，说明同一个程序的两种运行方式；两种方式的测量窗口执行的都是图 1 中同一段代码，区别在于由谁计时、由谁采集。</p>
+<p>直接运行是 <code>bench</code> 子命令：程序依次完成设置阶段、预热一遍并计算摘要、逐遍计时、打印结果表、写 JSON，不等待外层脚本的信号，测量结束后也不忙等（3.4 节）。遍数默认为至少 5 遍且总时长至少 10 秒，可用 <code>--passes</code> 指定。环境变量 <code>FASTOKENS_*</code> 由程序按原 cell 的规则自己设置（线程池关、段缓存关），调用方导出的同名变量被替换，原值记进 JSON。</p>
+<pre><code>bash gen-data/gen_data.sh                    # 生成 t46-data/，逐个文件核对 sha256
+b-split/bin/$(uname -m)/b-split bench
+d-tokenize/bin/$(uname -m)/d-tokenize bench
+python3.11 d-prod/driver/d_prod.py bench
+python3.11 f-main/driver/f_main.py bench</code></pre>
+<p>程序默认从 gen-data 的输出目录读请求文件和 <code>tokenizer.json</code>；<code>--data</code> 指定别的目录，<code>--prompts</code>、<code>--tokenizer</code> 换成自己的请求文件（同样的记录格式）或另一份 GLM-5.2 配置的 <code>tokenizer.json</code>，<code>--out</code> 指定 JSON 的位置。结果表各行如下。</p>
+<div class="tbl"><table>
+<thead><tr><th>行</th><th>内容</th></tr></thead>
+<tbody>
+<tr><td class="nw">程序</td><td>程序名，以及可执行文件或 <code>.so</code> 的 sha256；Python 程序另列解释器版本</td></tr>
+<tr><td class="nw">输入</td><td>输入名 <code>prod</code> 与式 (1) 的 <code>input.sha256</code></td></tr>
+<tr><td class="nw">分词器</td><td><code>tokenizer.json</code> 的 sha256</td></tr>
+<tr><td class="nw">规模</td><td>条数、字节数、单元数（B-split 为切分片段数，D-tokenize 为文本段数，D-prod 与 F-main 为每遍调用数）、token 数</td></tr>
+<tr><td class="nw">每遍时间</td><td>中位数、最小值、最大值与遍数</td></tr>
+<tr><td class="nw">吞吐</td><td>MB/s 与百万 token/s，按中位数计算</td></tr>
+<tr><td class="nw">每单位</td><td>ns/token、ns/字节，以及每段或每次调用的时间</td></tr>
+<tr><td class="nw">结果核对</td><td>式 (2) 的 <code>ids_digest</code>、token 数、<code>input.sha256</code> 三项与原 cell 是否一致，逐项写「一致」「不一致」或「无参考值」</td></tr>
+</tbody></table></div>
+<p>采集方式是 <code>list</code>、<code>run</code>、<code>calibrate</code> 三个子命令，按 cell 包的 <code>CONTRACT.zh-CN.md</code> 第 1–8 节实现，由 cell 包的 <code>capture_cells.sh</code> 驱动。<code>capture_cells.sh</code> 只从自己所在目录下的 <code>segcells/&lt;arch&gt;/segcells</code> 启动 cell 包以外的程序，所以每个程序要单独建一个采集目录，用符号链接引用 cell 包的文件，cell 包和 <code>capture_cells.sh</code> 都不修改：</p>
+<pre><code>mkdir cap-b-split &amp;&amp; cd cap-b-split
+for f in capture_cells.sh cell_runner.py expected.json postprocess; do ln -s &lt;cell 包目录&gt;/$f .; done
+ln -s &lt;b-split 目录&gt;/segcells segcells
+TOK_EXPECT_ARCH=$(uname -m) TOK_KIT_ROOT=&lt;完整包目录&gt; CELL_ONLY=B-split.seg-off-t46 bash capture_cells.sh</code></pre>
+<p><code>capture_cells.sh</code> 照常执行全部 8 步：检查环境、生成并校验流量、校准并定出迭代数（测量窗口遍历输入的遍数）、计数遍、验证遍、折叠调用栈、归段、汇总。cell 包的 <code>cell_runner.py list</code> 仍会列出它自己的 py cell，<code>CELL_ONLY</code> 只运行本程序那一行。四个程序在清单中的 config 名为 <code>seg-off-t46</code>，设置与原 cell 的 <code>seg-off</code> 相同（段缓存关、线程池关），id 因此是 <code>B-split.seg-off-t46</code> 等：<code>capture_cells.sh</code> 合并清单时拒绝重复的 id，而 <code>cell_runner.py list</code> 已列出同名的 <code>D-prod.seg-off</code> 与 <code>F-main.seg-off</code>。cell 名不变，同名 cell 共用一个迭代数，归段规则照常适用；D-prod、F-main 还可以和原 py cell 在同一次运行里对照，例如 <code>CELL_ONLY="D-prod.seg-off D-prod.seg-off-t46"</code>。</p>
+<p>直接运行由程序自己计时并打印结果表，采集方式由未经修改的 <code>capture_cells.sh</code> 驱动并挂接 perf，两种方式的测量窗口执行图 1 中同一段代码。</p>
+
+<h3 id="s3-2">3.2 结果核对与摘要算法</h3>
+<p>3.1 节结果表的最后一行是结果核对；本节给出它比较的两个摘要的算法，二者分别覆盖图 1 流水线的输入端和输出端。</p>
+<p>两个摘要由 cell 包的约定（<code>CONTRACT.zh-CN.md</code> 第 8 节）定义。单元指一次调用的输入，一次 <code>encode</code> 的单元是一个字符串。le<sub>k</sub>(x) 表示整数 x 的 k 字节小端表示，‖ 表示字节串依次拼接。</p>
+<div class="eqn"><span class="f">input.sha256 = SHA-256( ‖<sub>u</sub> [ le<sub>8</sub>(<i>m<sub>u</sub></i>) ‖ ‖<sub><i>s</i>∈<i>u</i></sub> ( le<sub>8</sub>(|<i>s</i>|) ‖ utf8(<i>s</i>) ) ] )</span><span class="n">(1)</span></div>
+<p>式 (1) 中 <i>u</i> 按顺序取遍全部单元，<i>m<sub>u</sub></i> 是单元 <i>u</i> 中字符串的个数，|<i>s</i>| 是字符串 <i>s</i> 的 UTF-8 字节数。</p>
+<div class="eqn"><span class="f">ids_digest = BLAKE2b-128( ‖<sub><i>r</i></sub> [ le<sub>8</sub>(<i>n<sub>r</sub></i>) ‖ le<sub>4</sub>(id<sub><i>r</i>,1</sub>) ‖ … ‖ le<sub>4</sub>(id<sub><i>r</i>,<i>n<sub>r</sub></i></sub>) ] )</span><span class="n">(2)</span></div>
+<p>式 (2) 中 <i>r</i> 按顺序取遍每次调用的结果，<i>n<sub>r</sub></i> 是结果 <i>r</i> 的 id 个数；BLAKE2b 取 16 字节输出，不带密钥。两个式子都在每一项前写入长度，拼接因此没有歧义：两条结果 [1, 2]、[3] 与 [1]、[2, 3] 的 id 串相同，写入的字节却不同，摘要也不同。式 (2) 相同，说明 1024 条请求中每一条的 id 序列都与原 cell 相同，请求之间的边界也相同。</p>
+<div class="exbox"><h4>例 2</h4>
+<p>算例：一个单元只含字符串 <code>ab</code>。按式 (1) 写入 18 个字节：<code>01 00 00 00 00 00 00 00</code>（字符串个数 1），<code>02 00 00 00 00 00 00 00</code>（字节数 2），<code>61 62</code>（<code>a</code>、<code>b</code> 的 UTF-8）。一条结果为 [5, 7]，按式 (2) 写入 16 个字节：<code>02 00 00 00 00 00 00 00</code>（id 个数 2），<code>05 00 00 00</code>，<code>07 00 00 00</code>。</p>
+</div>
+<p>原 cell 对 <code>prod</code> 的结果记在每个程序目录的 <code>expected.json</code> 中：<code>input.sha256</code> 为 <code>47d39237…</code>，<code>ids_digest</code> 为 <code>2963ad0289ff546fcd6404d55c0d2423</code>，每遍 71,349,531 个 token。结果核对逐项比较这三项。各程序 <code>ids_digest</code> 的来源不同：B-split 取设置阶段核对过的整条编码（2.2 节），D-tokenize 取预热那一遍分词的结果，D-prod 与 F-main 取预热时读取 <code>.ids</code> 的结果。另有一项按单元计数的核对：B-split 每遍的切分片段数为 849,552，D-tokenize 每遍的文本段数为 259,595，都与原 cell 相同。</p>
+<p>只有输入是 <code>prod</code>、分词器是 GLM-5.2 的 <code>tokenizer.json</code> 本身时才有参考值。换成自己的请求文件或另一份 <code>tokenizer.json</code> 时，结果表写「无参考值」，<code>measure.json</code> 中的 <code>matches_expected</code> 为 <code>null</code>；要与原 cell 对照，须用同样的数据再运行一次原 cell。</p>
+<p>结果核对用式 (1) 确认输入相同，用式 (2) 确认每条请求的 id 序列相同；两项都与原 cell 的 <code>expected.json</code> 一致时，新程序与原代码给出相同的结果。</p>
+
+<h3 id="s3-3">3.3 性能保真与三种偏离来源</h3>
+<p>3.2 节核对的是结果，结果相同不说明耗时相同；本节说明性能比较的基线与门限，以及偏离的三种来源，它们分别落在图 1 各段的机器码、进程的堆和解释器上。</p>
+<p><b>基线</b>是同一台机器上原 cell 的每遍时间。B-split、D-tokenize 对照 cell 包的原 bin cell（<code>segcells</code> 以 <code>--cell B-split</code> 或 <code>--cell D-tokenize</code>、<code>--config seg-off</code> 运行）；D-prod、F-main 对照 cell 包的 <code>cell_runner.py</code> 加原轮子，与新程序由同一个 Python 3.11 运行。比较时原 cell 与新程序交替各运行 5 次 <code>calibrate</code>，各取每遍时间 <code>per_iteration_s</code> 的中位数，要求 |新 ÷ 原 − 1| ≤ 5%，这条判据即保真门限。交替运行使两边经历相同的机器状态变化；取 5 个进程的中位数，是因为 Rust 标准库的 <code>HashMap</code> 在每个进程中使用随机的 SipHash 密钥，哈希表的槽位布局随进程变化，单个进程的结果有进程间波动，原 cell 也一样。门限以 aarch64 上的原生比较为准；x86_64 产物要在 x86_64 机器上原生比较，步骤见各程序 README 第 6 节，经二进制翻译运行得到的比较只作参考。</p>
+<p><b>代码布局。</b>删去代码会改变保留函数的机器码：函数的大小、内联决定、寄存器分配和对齐都可能随之变化。比较原产物与新产物（aarch64）的反汇编，可以看到三种情形。第一，函数删去分支后变小：<code>identity_segments</code> 由 860 字节变为 44 字节，删去 normalizer 检查和两段式切分后，它只剩对 <code>split_with_opt</code> 的一次调用。第二，源码不变的函数也会变：<code>merge_with_atoms</code> 与原文逐字相同，机器码却由 23,300 字节变为 14,828 字节。它调用的 <code>merge_segment</code> 和 <code>lookup_c</code> 都标了 <code>#[inline(always)]</code>，这两个函数在拷贝清单里都删去了由配置决定的分支；函数被内联时，被内联函数的改动也会改变调用者的机器码。第三，内联决定反向变化：绑定中 <code>ids</code> 的 getter 由 268 字节变为 1,212 字节。原产物里 <code>u32_list</code> 是独立函数，原文源码有四处调用它；新程序的源码只剩 getter 一处调用，编出的 <code>.so</code> 里没有独立的 <code>u32_list</code>，它的代码在 getter 里。另有一处删除改变了窗口里执行的工作本身：原绑定每次 <code>encode</code> 都调用一次 <code>prebuild_lists</code>（线程池的建表快路径），线程池关闭时它只做判断，然后返回全为空的表。这次调用只为线程池服务，按 2.1 节的规则随线程池一并删去。原产物的反汇编显示，D-prod 的窗口因此每次调用少一次读锁的加锁与解锁、一次 <code>fanout::threads()</code> 调用和一次 8 字节的分配与释放。这类变化用反汇编比较（函数大小、指令数、内联了哪些函数）定位，用保真门限判断能否接受；某一处删除使门限不能通过时，只恢复那一处，并在拷贝清单里写明原因。</p>
+<p><b>堆的分配历史。</b>glibc 的 <code>malloc</code> 对超过门限的大块内存改用 <code>mmap</code> 分配，这个门限会随释放过的大块向上调整，所以测量窗口开始时的门限取决于此前的分配历史。原库建分词器时，除整条编码要用的结构以外，还要构造正则 <code>Split</code>（编译 PCRE2 与 fancy-regex 正则）、两个 <code>daachorse</code> 自动机、<code>MergeMap</code> 等只为删去的代码服务的结构；新程序按 2.1 节的规则不再构造它们，设置阶段的分配历史因此与原 cell 不同。门限没有提高到同样的值时，窗口里长请求的结果数组可能改由 <code>mmap</code> 与 <code>munmap</code> 分配，每次都带来系统调用和缺页，每遍时间随之改变。设置阶段照原 cell 保留整条编码（2.2 节），使分配历史尽量接近；其余差别用 strace 统计窗口内的内存系统调用、用 <code>measure.json</code> 中的 <code>minflt</code> 统计缺页，与原 cell 比较。</p>
+<p><b>解释器。</b>D-prod 与 F-main 的窗口里有相当一部分是解释器本身的工作：调用分派、建对象、<code>list_dealloc</code>。2.3 节的两处运行期差别使不同版本测到的工作不同：3.9 上每次 <code>encode</code> 多两次 UTF-8 复制，3.12 起 F-main 对 id 不超过 256 的元素不再写引用计数。所以保真门限只在 3.11 上核对，基线与新程序用同一个解释器。两台机器上的 3.11 也可能由不同的编译器和编译选项构建，比较前先核对 <code>loaded</code> 中记下的版本、<code>CC</code> 与 <code>CONFIG_ARGS</code>。</p>
+<p>性能保真以同一台机器上交替测量的 5% 门限为判据，偏离可能来自代码布局、堆的分配历史和解释器三处，分别用反汇编比较、窗口内系统调用与缺页统计、解释器信息核对来定位。</p>
+
+<h3 id="s3-4">3.4 采集约定与成分核对</h3>
+<p>3.3 节的门限依据程序自己的计时；本节说明采集方式下程序与 <code>capture_cells.sh</code> 之间的约定，以及成分核对怎样确认图 1 中的目标段在测量窗口里占主导。</p>
+
+<figure class="fig">
+<div class="sv"><svg viewBox="0 0 760 236" role="img" aria-label="采集方式下一次 run 的时间线：设置、预热、等待 go、测量窗口、drain、退出，以及外层脚本挂接与解除挂接的时机">
+  <text x="16" y="14" class="t-ink3" font-size="11">cell 进程写出</text>
+  <text x="16" y="36" class="t-ink" font-size="11">写 <tspan class="mono">cell.pid</tspan></text>
+  <path d="M18 41 V74" class="k-ink3" stroke-width="1"/>
+  <text x="216" y="58" text-anchor="middle" class="t-ink" font-size="11">写 <tspan class="mono">ready</tspan></text>
+  <path d="M216 62 V74" class="k-ink3" stroke-width="1"/>
+  <text x="300" y="36" text-anchor="middle" class="t-ink" font-size="11">看到 <tspan class="mono">go</tspan>：<tspan class="mono">measure START</tspan></text>
+  <path d="M300 41 V74" class="k-ink3" stroke-width="1"/>
+  <text x="546" y="58" text-anchor="middle" class="t-ink" font-size="11"><tspan class="mono">measure END</tspan>：写 <tspan class="mono">measure.json</tspan></text>
+  <path d="M546 62 V74" class="k-ink3" stroke-width="1"/>
+  <text x="744" y="36" text-anchor="end" class="t-ink" font-size="11">写 <tspan class="mono">exit.json</tspan></text>
+  <path d="M742 41 V74" class="k-ink3" stroke-width="1"/>
+
+  <rect x="16" y="76" width="104" height="32" class="s-panel k-rule"/>
+  <text x="68" y="96" text-anchor="middle" class="t-ink" font-size="11"><tspan class="mono">setup</tspan> 设置</text>
+  <rect x="120" y="76" width="96" height="32" class="s-panel k-rule"/>
+  <text x="168" y="96" text-anchor="middle" class="t-ink" font-size="11"><tspan class="mono">warmup</tspan> 预热</text>
+  <rect x="216" y="76" width="84" height="32" class="s-paper k-ink3" stroke-dasharray="5 4"/>
+  <text x="258" y="96" text-anchor="middle" class="t-ink3" font-size="11">睡眠等 <tspan class="mono">go</tspan></text>
+  <rect x="300" y="76" width="246" height="32" class="s-pensoft k-pen"/>
+  <text x="423" y="96" text-anchor="middle" class="t-ink" font-size="11.5"><tspan class="mono">measure</tspan> 测量窗口：只运行测量循环</text>
+  <rect x="546" y="76" width="116" height="32" class="s-panel k-rule"/>
+  <text x="604" y="96" text-anchor="middle" class="t-ink" font-size="11"><tspan class="mono">drain</tspan> 忙等</text>
+  <rect x="662" y="76" width="82" height="32" class="s-panel k-rule"/>
+  <text x="703" y="96" text-anchor="middle" class="t-ink" font-size="11">退出</text>
+
+  <text x="16" y="134" class="t-ink3" font-size="11">capture_cells.sh 的动作</text>
+  <path d="M258 108 V119" class="k-ink3" stroke-width="1"/>
+  <text x="294" y="136" text-anchor="end" class="t-ink" font-size="11">读 <tspan class="mono">cell.pid</tspan>，<tspan class="mono">*_attach</tspan></text>
+  <path d="M300 108 V137" class="k-ink3" stroke-width="1"/>
+  <text x="300" y="154" text-anchor="middle" class="t-ink" font-size="11">创建 <tspan class="mono">go</tspan></text>
+  <path d="M546 108 V119" class="k-ink3" stroke-width="1"/>
+  <text x="546" y="136" text-anchor="middle" class="t-ink" font-size="11"><tspan class="mono">*_detach</tspan></text>
+  <path d="M742 108 V137" class="k-ink3" stroke-width="1"/>
+  <text x="744" y="154" text-anchor="end" class="t-ink" font-size="11">等进程退出，查 <tspan class="mono">exit.json</tspan></text>
+
+  <rect x="258" y="166" width="288" height="24" rx="5" class="s-oksoft k-ok"/>
+  <text x="402" y="182" text-anchor="middle" class="t-ink" font-size="10.5">挂接期间：计数遍 <tspan class="mono">perf stat</tspan>，验证遍 <tspan class="mono">perf record</tspan></text>
+  <path d="M300 202 V210 H546 V202" fill="none" class="k-pen" stroke-width="1.4"/>
+  <text x="423" y="226" text-anchor="middle" class="t-pen" font-size="11"><tspan class="mono">fold.sh --phases</tspan> 只保留这一段的样本</text>
+</svg></div>
+<figcaption>图 4　采集方式下一次 <code>run</code> 的时间线。上方是 cell 进程写出的文件，每个阶段的开始与结束还各写一行 <code>phases.jsonl</code>；下方是 <code>capture_cells.sh</code> 的动作。挂接在创建 <code>go</code> 之前完成，此时进程在睡眠等待；读到 <code>measure END</code> 立即解除挂接，drain 期间不计数。验证遍的样本由 <code>fold.sh</code> 按两个阶段标记截取，所以火焰图只含图 1 中被测段所在的测量窗口。</figcaption>
+</figure>
+
+<p>约定按 <code>CONTRACT.zh-CN.md</code> 第 1–8 节执行，图 4 是一次 <code>run</code> 的时间线。进程启动后第一件事是写 <code>cell.pid</code>：Python 程序在导入 <code>_native</code> 之前写，Rust 程序在读输入之前写。每个阶段的开始和结束各写一行 <code>phases.jsonl</code>，同时向标准输出写一行 <code>PHASE</code>，时间取 <code>CLOCK_MONOTONIC</code>。预热结束后写 <code>ready</code>，进程睡眠等待同目录出现 <code>go</code>，最多等 <code>CELL_GO_WAIT_S</code> 秒（默认 10 秒）。测量窗口里只运行测量循环，不计时、不算摘要、不写文件；窗口前后读取进程与主线程的 CPU 时间和 <code>getrusage</code> 的结果。<code>measure END</code> 之后立即写 <code>measure.json</code>，然后进入 <b>drain</b>：忙等 <code>CELL_DRAIN_S</code> 秒（默认 10 秒），使进程号在外层脚本解除挂接时仍然存在，这段时间不计入任何结果。最后写 <code>exit.json</code>，以 0 退出；出现任何异常都不写 <code>exit.json</code>，这一遍判废。</p>
+<p>外层脚本看到 <code>ready</code> 后读取进程号、挂接工具，再创建 <code>go</code>；读到 <code>measure END</code> 立即解除挂接。计数遍调用 <code>topdown_attach</code> 与 <code>topdown_detach</code>，cell 包中这对函数留空，由使用者加入 <code>perf stat -p</code> 的事件组；验证遍调用 <code>flamegraph_attach</code> 与 <code>flamegraph_detach</code>，默认实现是 <code>perf record -e cycles -F 499 --call-graph dwarf,16384 -k CLOCK_MONOTONIC -p &lt;进程号&gt;</code>，停止时发送 SIGINT。全部遍结束后，<code>fold.sh --phases</code> 只保留测量窗口内的样本，<code>classify_cell.py</code> 按帧名归段并写出 <code>composition.md</code>，<code>compare.py</code> 汇总计数。</p>
+<p>D-prod、F-main 在清单中的类型写 <code>bin</code>，因为 <code>capture_cells.sh</code> 只能经 <code>segcells/&lt;arch&gt;/segcells</code> 启动 cell 包以外的程序；它们的 <code>measure.json</code> 仍按 py cell 的字段写，含调用次数 <code>calls</code>、每次调用的时间 <code>per_call_ns</code> 和扩展模块的 <code>native_sha256</code>，<code>loaded.python</code> 记实际的解释器版本。四个程序的预期成分如下表。</p>
+<div class="tbl"><table>
+<thead><tr><th>程序</th><th>目标段</th><th>角色</th><th>成分的预期</th><th>测试容器中的目标段份额（方法核对）</th></tr></thead>
+<tbody>
+<tr><td class="nw">B-split</td><td>B</td><td>支配</td><td>B 占绝大部分，其余为驱动循环（H）</td><td>100.0%，达标</td></tr>
+<tr><td class="nw">D-tokenize</td><td>D</td><td>支配</td><td>D 占绝大部分，其余为驱动循环和写入附加 token 的 id（H）</td><td>99.5%，达标</td></tr>
+<tr><td class="nw">D-prod</td><td>A+B+D</td><td>混合</td><td>A、B、D 合计占绝大部分，三段各自的份额连同报告</td><td>99.9%，达标</td></tr>
+<tr><td class="nw">F-main</td><td>F</td><td>支配</td><td>建列表与 <code>list_dealloc</code> 释放列表</td><td>100.0%，达标</td></tr>
+</tbody></table></div>
+<p>表中最后一列在一台没有硬件计数器的 aarch64 测试容器里取得：验证遍改用 <code>cpu-clock</code> 事件（<code>CELL_TEST_EVENT=cpu-clock</code>），其余按上面的流程由 <code>capture_cells.sh</code> 判定。这组份额只说明负载构造与挂接方式正确，属于方法核对，不是性能结论；目标机上以验证遍的 <code>cycles</code> 为准。</p>
+<p>采集方式沿用 cell 包的进程号、阶段标记、<code>ready</code> 与 <code>go</code>、测量窗口和 drain 约定，计数遍挂接 top-down、验证遍挂接火焰图，成分核对确认图 1 中的目标段在测量窗口里占主导。</p>
+
+<p class="partend">第 3 部分的结论：同一个程序可以直接运行，也可以由 <code>capture_cells.sh</code> 采集；结果由式 (1)、式 (2) 与原 cell 对照，性能由 5% 保真门限对照，成分由验证遍的火焰图核对。</p>
+
+<div class="exbox"><h4>习题 5</h4>
+<p>说明删去 <code>encode_pipeline</code> 中的非扫描器回退分支为什么可能改变 D-prod 的每遍时间，即使 GLM-5.2 的编码从不执行这一支；再说明用哪两种办法核对这一影响。</p>
+<details><summary>解答</summary>
+<p>回退分支调用的 <code>tokenize_pre_tokenized</code> 标了 <code>#[inline]</code>，在原产物里可能整段内联进 <code>encode_pipeline</code>。删去这一支后，<code>encode_pipeline</code> 的大小、寄存器分配、基本块布局和对齐都可能变化，而 <code>encode_pipeline</code> 在 D-prod 的窗口里每次调用都执行（图 1 的 A 段），所以每遍时间可能改变，与这一支是否执行无关。核对办法有两种：比较原产物与新产物中 <code>encode_pipeline</code> 的反汇编（函数大小、指令数、内联了哪些函数）；按 3.3 节的 5% 保真门限比较每遍时间，不能通过时只恢复这一处。</p>
+</details></div>
+<div class="exbox"><h4>习题 6</h4>
+<p>两台机器上各运行一次 D-prod，要比较两边的计数。列出比较前应在 <code>measure.json</code> 的 <code>loaded</code> 中核对的字段，并说明理由。</p>
+<details><summary>解答</summary>
+<p>核对 <code>python</code>、<code>python_version_full</code>、<code>python_executable</code>、<code>python_cc</code> 与 <code>python_config_args</code>，即解释器的版本、可执行文件、编译器和配置参数。D-prod 的窗口里有解释器本身的工作（调用分派、建对象、释放对象），版本不同会改变 <code>utf8</code> 与小整数引用计数的行为（2.3 节）；版本相同而编译器或编译选项不同时，解释器自身的机器码也不同。这几项不一致时，A 段和 H 段的差别中混有解释器构建的差别。</p>
+</details></div>
+<div class="exbox"><h4>实验 2</h4>
+<p>直接运行 B-split，核对结果表的规模与结果核对两行。</p>
+<ol>
+<li>在五个程序目录所在的目录运行 <code>bash gen-data/gen_data.sh</code>，确认 <code>seed0.jsonl</code>、<code>seed0.glm-5.2.prompts</code>、<code>tokenizer.json</code> 三行都显示 <code>MATCH</code>。</li>
+<li>运行 <code>b-split/bin/$(uname -m)/b-split bench --passes 5</code>。</li>
+<li>查看结果表的「规模」与「结果核对」两行。</li>
+</ol>
+<p>预期现象：规模一行依次给出 1024 条请求、265,119,614 字节、849,552 段、71,349,531 个 token；结果核对一行的 <code>ids_digest</code> 以 <code>2963ad0289ff</code> 开头，<code>ids_digest</code>、token 数、<code>input.sha256</code> 三项都为「一致」。每遍时间取决于机器，本页不给参考值。</p>
+</div>
+<div class="exbox"><h4>实验 3</h4>
+<p>用两个解释器直接运行 D-prod，比较结果核对与解释器信息。</p>
+<ol>
+<li>运行 <code>python3.11 d-prod/driver/d_prod.py bench --passes 5 --out d-prod.311.json</code>。</li>
+<li>运行 <code>python3.9 d-prod/driver/d_prod.py bench --passes 5 --out d-prod.39.json</code>；目标机没有 3.9 时，换成另一个不低于 3.9 的 CPython。</li>
+<li>比较两次结果表的「结果核对」一行，以及两个 JSON 中的 <code>first_pass.ids_digest</code> 与 <code>loaded.python</code>。</li>
+</ol>
+<p>预期现象：两次的结果核对三项都为「一致」，<code>first_pass.ids_digest</code> 相同；<code>loaded.python</code> 分别为两个解释器的版本号。不用 3.11 运行时，结果表末尾多一行注意，说明 5% 保真门限只在 3.11 上验证过。两次的每遍时间不同，其中一部分来自 3.9 上的 UTF-8 复制（2.3 节），属于解释器带来的差别。</p>
+</div>
+</section>
+
+<section class="chap" id="s4" data-title="4 结论">
+<h2><span class="no">4</span>结论</h2>
+<p>全篇的问题是怎样把 fastokens 一次编码中的一段放进一个独立进程测量，并保证测到的仍是原来那段代码的行为。按框架的顺序，三部分的结论如下。</p>
+<ol>
+<li>被测的对象是图 1 上 GLM-5.2 一次编码中的一段，四个程序各让一段在测量窗口里占主导，并用火焰图的成分核对这一点。</li>
+<li>每个程序由按配置 C 拷贝、保留原帧名的代码，各自的驱动，以及与原 cell 逐字节相同的输入构成。</li>
+<li>同一个程序可以直接运行，也可以由 <code>capture_cells.sh</code> 采集；结果由式 (1)、式 (2) 与原 cell 对照，性能由 5% 保真门限对照，成分由验证遍的火焰图核对。</li>
+</ol>
+<p>因此，拷贝只删去由配置决定的代码、输入与原 cell 逐字节相同，并且结果摘要、成分都与原 cell 一致、每遍时间落在保真门限内时，独立程序测到的是原来那段代码的行为。</p>
+</section>
+
+<section class="chap" id="s5" data-title="附录">
+<h2>附录</h2>
+<p>附录收录正文用到的命令、文件、拷贝清单摘要、术语和数字出处，各项默认折叠。</p>
+
+<h3 id="s5-a">附录 A　命令速查</h3>
+<details><summary>展开命令速查</summary>
+<p>以下命令都在五个程序目录所在的目录里运行；<code>&lt;arch&gt;</code> 为 <code>uname -m</code> 的输出（<code>aarch64</code> 或 <code>x86_64</code>）。</p>
+<pre><code># 生成测试数据（python3 ≥ 3.9 与 git；可用 PYTHON=&lt;解释器&gt; 指定解释器）
+bash gen-data/gen_data.sh                 # 输出到 gen-data 旁边的 t46-data/
+bash gen-data/gen_data.sh &lt;目录&gt;          # 输出到指定目录，运行程序时加 --data &lt;目录&gt;
+
+# 直接运行
+b-split/bin/$(uname -m)/b-split bench [--data DIR] [--prompts F] [--tokenizer F] [--passes N] [--expected F] [--out F]
+d-tokenize/bin/$(uname -m)/d-tokenize bench [同上]
+python3.11 d-prod/driver/d_prod.py bench [同上]
+python3.11 f-main/driver/f_main.py bench [同上]
+
+# 采集方式（以 D-prod 为例；另三个程序把 d-prod、D-prod 换成各自的名字）
+mkdir cap-d-prod &amp;&amp; cd cap-d-prod
+for f in capture_cells.sh cell_runner.py expected.json postprocess; do ln -s &lt;cell 包目录&gt;/$f .; done
+ln -s &lt;d-prod 目录&gt;/segcells segcells
+TOK_EXPECT_ARCH=$(uname -m) TOK_KIT_ROOT=&lt;完整包目录&gt; CELL_ONLY=D-prod.seg-off-t46 bash capture_cells.sh
+# 与原 py cell 同一次运行对照
+TOK_EXPECT_ARCH=$(uname -m) TOK_KIT_ROOT=&lt;完整包目录&gt; CELL_ONLY="D-prod.seg-off D-prod.seg-off-t46" bash capture_cells.sh
+
+# 换解释器（D-prod、F-main；采集方式的启动器与直接运行都认这个变量）
+T46_PYTHON=python3.12 ...</code></pre>
+<p>保真比较（以 x86_64 上的 B-split 为例，两边交替各 5 次，取中位数之比，|比值 − 1| ≤ 5% 为通过；D-tokenize 换 <code>--cell D-tokenize</code>，D-prod 与 F-main 的原 cell 用 <code>python3.11 &lt;cell 包&gt;/cell_runner.py</code>）：</p>
+<pre><code>ORIG="&lt;cell 包&gt;/segcells/x86_64/segcells"
+NEW="$PWD/b-split/segcells/x86_64/segcells"
+COMMON="--cell B-split --kit-tok &lt;完整包&gt;/kit-tok --tokenizer &lt;完整包&gt;/models/GLM-5.2-tok/tokenizer.json --expected &lt;cell 包&gt;/expected.json"
+for i in 1 2 3 4 5; do
+  $ORIG calibrate $COMMON --config seg-off --dir cal-orig-$i
+  $NEW calibrate $COMMON --config seg-off-t46 --dir cal-new-$i
+done
+python3 -c "import json,statistics as s
+m=lambda k:s.median(json.load(open(f'cal-{k}-{i}/calibrate.json'))['per_iteration_s'] for i in range(1,6))
+r=m('new')/m('orig'); print('new/orig = %.4f' % r, 'PASS' if abs(r-1)&lt;=0.05 else 'FAIL')"</code></pre>
+<p>做计时比较时，机器上不要运行别的重任务。</p>
+</details>
+
+<h3 id="s5-b">附录 B　文件清单</h3>
+<details><summary>展开文件清单</summary>
+<div class="tbl"><table>
+<thead><tr><th>目录</th><th>文件</th><th>内容</th></tr></thead>
+<tbody>
+<tr><td class="nw" rowspan="5">gen-data/</td><td><code>gen_data.sh</code></td><td>入口：克隆语料、生成流量、渲染、解压分词器、逐个核对 sha256（新写）</td></tr>
+<tr><td><code>scripts/</code></td><td><code>workload.py</code>、<code>gen_workload.py</code>、<code>glm52_render.py</code>、<code>render_prompts.py</code>、<code>vllm_tok_bench.py</code>，生成链的拷贝</td></tr>
+<tr><td><code>data/corpus-66e634f3.bundle</code></td><td>语料，1,729,535 字节</td></tr>
+<tr><td><code>data/tokenizer.json.gz</code>、<code>data/EXPECTED_SHA256.txt</code></td><td>GLM-5.2 的 <code>tokenizer.json</code>（gzip 压缩后 2,993,466 字节）；参考 sha256</td></tr>
+<tr><td><code>README.zh-CN.md</code>、<code>COPY_LEDGER.zh-CN.md</code></td><td>说明；拷贝清单</td></tr>
+<tr><td class="nw" rowspan="5">b-split/<br>d-tokenize/</td><td><code>bin/&lt;arch&gt;/b-split</code>（或 <code>d-tokenize</code>）</td><td>两种架构的可执行文件，带 <code>.sha256</code> 与 <code>BUILD_ID.txt</code>（镜像、工具链、编译选项）</td></tr>
+<tr><td><code>segcells/</code></td><td>采集方式的挂载件：<code>cells.tsv</code>（清单一行），<code>&lt;arch&gt;/segcells</code>（指向 <code>bin/&lt;arch&gt;/</code> 下程序的符号链接）及其 sha256</td></tr>
+<tr><td><code>src/</code></td><td>Cargo 工作区：<code>core/</code>（拷贝的库，<code>[lib] name = fastokens</code>）、<code>bench/</code>（驱动）、<code>Cargo.lock</code>、<code>.cargo/config.toml</code></td></tr>
+<tr><td><code>expected.json</code></td><td>原 cell 对 <code>prod</code> 的结果：<code>input.sha256</code>、<code>ids_digest</code>、每遍 token 数</td></tr>
+<tr><td><code>COPY_LEDGER.zh-CN.md</code>、<code>COPY_DIFF.txt</code>、<code>README.zh-CN.md</code></td><td>拷贝清单；有改动条目的逐行差异；说明（含保真比较的结果与步骤）</td></tr>
+<tr><td class="nw" rowspan="5">d-prod/<br>f-main/</td><td><code>lib/&lt;arch&gt;/_native.abi3.so</code></td><td>两种架构的扩展模块（abi3-py39），带 <code>.sha256</code> 与 <code>BUILD_ID.txt</code>；两个程序的这一文件相同</td></tr>
+<tr><td><code>driver/d_prod.py</code>（或 <code>f_main.py</code>）</td><td>Python 驱动：采集方式的 <code>list</code>、<code>run</code>、<code>calibrate</code> 与直接运行的 <code>bench</code></td></tr>
+<tr><td><code>segcells/</code></td><td><code>cells.tsv</code>（类型 <code>bin</code>），<code>&lt;arch&gt;/segcells</code>（sh 启动器）及其 sha256</td></tr>
+<tr><td><code>src/</code></td><td><code>core/</code>（拷贝的库）、<code>native/</code>（拷贝的绑定，<code>[lib] name = _native</code>，含 <code>build.rs</code> 与 <code>pyproject.toml</code>）、<code>Cargo.lock</code></td></tr>
+<tr><td><code>expected.json</code>、<code>COPY_LEDGER.zh-CN.md</code>、<code>COPY_DIFF.txt</code>、<code>README.zh-CN.md</code></td><td>同上</td></tr>
+</tbody></table></div>
+<p>每个目录另有 <code>MANIFEST.sha256</code>，列出目录内各文件的 sha256。</p>
+</details>
+
+<h3 id="s5-c">附录 C　拷贝清单摘要</h3>
+<details><summary>展开拷贝清单摘要</summary>
+<p>来源：库与绑定取自原库（fastokens 0.3.4 加段缓存，提交 <code>22979b9</code>）的 <code>src/</code> 与 <code>python/src/lib.rs</code>；Rust 程序的钩子和驱动取自原 bin cell 的源码（提交 <code>1b2b20d</code> 的 <code>src/lib.rs</code> 与 <code>examples/segcells.rs</code>）；Python 驱动取自 cell 包的 <code>cell_runner.py</code>。条目统计只含 Rust 源码，Python 驱动的改动另列在各程序清单的末尾。</p>
+<div class="tbl"><table>
+<thead><tr><th>程序</th><th>条目（无改动 / 有改动 / 新写 / 块头）</th><th>库的行数</th><th>驱动与绑定的行数</th></tr></thead>
+<tbody>
+<tr><td class="nw">B-split</td><td>464（350 / 67 / 5 / 42）</td><td>7,134</td><td>驱动 <code>src/bench/src/main.rs</code> 1,533</td></tr>
+<tr><td class="nw">D-tokenize</td><td>468（354 / 67 / 5 / 42）</td><td>7,158</td><td>驱动 1,588</td></tr>
+<tr><td class="nw">D-prod</td><td>410（301 / 66 / 1 / 42）</td><td>7,115</td><td>绑定 451（原文 2,052），驱动 <code>d_prod.py</code> 579</td></tr>
+<tr><td class="nw">F-main</td><td>410（301 / 66 / 1 / 42）</td><td>7,115</td><td>绑定 451，驱动 <code>f_main.py</code> 576</td></tr>
+</tbody></table></div>
+<p>正文提到的条目如下。新位置的行号按 B-split 的 <code>src/core/src/lib.rs</code> 给出；D-tokenize 多一个钩子，D-prod、F-main 少一个钩子，<code>lib.rs</code> 中的行号相应平移。</p>
+<div class="tbl"><table>
+<thead><tr><th>条目</th><th>原位置（<code>22979b9</code>）</th><th>新位置</th><th>结果</th><th>改动</th></tr></thead>
+<tbody>
+<tr><td><code>Tokenizer::identity_segments</code></td><td>src/lib.rs 1610–1647</td><td>core/src/lib.rs 139–153</td><td>有改动</td><td>删 normalizer 检查与 NormSplit 两段式分支；返回类型少一层 <code>Option</code></td></tr>
+<tr><td><code>AddedTokens::split_with_opt</code></td><td>src/added_tokens.rs 373–416</td><td>core/src/added_tokens.rs 231–252</td><td>有改动</td><td>删全文扫描、并行、<code>ac_scan</code> 三支；保留 Teddy 与首字节候选两支</td></tr>
+<tr><td><code>AddedTokens::resolve_match</code></td><td>src/added_tokens.rs 589–625</td><td>—</td><td>不拷</td><td>GLM-5.2 的附加 token 都不做单词边界与左右去空白，命中原样作为切分片段</td></tr>
+<tr><td><code>Tokenizer::encode_pipeline</code></td><td>src/lib.rs 1722–1779</td><td>core/src/lib.rs 184–215</td><td>有改动</td><td>删扫描器路径的三个前提条件、段缓存一支和整个非扫描器流水线；不含附加 token 时调用 <code>encode_scanned</code> 的一支保留</td></tr>
+<tr><td><code>Tokenizer::scan_text_segment</code></td><td>src/lib.rs 1781–1804</td><td>core/src/lib.rs 236–247</td><td>有改动</td><td>删分块路径与 <code>scans_whole</code> 判断</td></tr>
+<tr><td><code>check_glm52_config</code></td><td>—</td><td>core/src/lib.rs 257–313</td><td>新写</td><td>启动检查</td></tr>
+<tr><td><code>Model::tokenize_scanned_segment</code></td><td>src/models.rs 93–104</td><td>core/src/models.rs 24–35</td><td>无改动</td><td>—</td></tr>
+<tr><td><code>Bpe::tokenize_scanned_segment</code></td><td>src/models/bpe.rs 4732–4820</td><td>core/src/models/bpe.rs 3278–3366</td><td>无改动</td><td>—</td></tr>
+<tr><td><code>Bpe::merge_with_atoms</code></td><td>src/models/bpe.rs 3817–3910</td><td>core/src/models/bpe.rs 2645–2738</td><td>无改动</td><td>—</td></tr>
+<tr><td><code>utf8</code></td><td>python/src/lib.rs 36–68</td><td>native/src/lib.rs 37–69</td><td>无改动</td><td>—</td></tr>
+<tr><td><code>u32_list</code></td><td>python/src/lib.rs 120–198</td><td>native/src/lib.rs 121–196</td><td>有改动</td><td>删在线程池上建列表的一支</td></tr>
+<tr><td><code>PyEncoding::py_ids</code></td><td>python/src/lib.rs 658–664</td><td>native/src/lib.rs 251–254</td><td>有改动</td><td>删交出预建列表的一支</td></tr>
+<tr><td><code>PyTokenizer::single_encoding</code></td><td>python/src/lib.rs 1094–1108</td><td>native/src/lib.rs 345–354</td><td>有改动</td><td>删 <code>prebuild_lists</code> 的调用</td></tr>
+<tr><td><code>PyTokenizer::encode</code></td><td>python/src/lib.rs 1534–1567</td><td>native/src/lib.rs 406–439</td><td>无改动</td><td>—</td></tr>
+</tbody></table></div>
+<p>行号区间含条目前的文档注释。原库 <code>src/</code> 中整个文件都没有拷贝的有：<code>normalizers.rs</code> 与 <code>normalizers/</code>、<code>decoders.rs</code> 与 <code>decoders/</code>、<code>fanout.rs</code>（线程池）、<code>segment_cache.rs</code>，以及测试文件 <code>component_parity_tests.rs</code>、<code>model_parity_tests.rs</code>、<code>ordinary_tests.rs</code>、<code>segment_cache_tests.rs</code>、<code>test_support.rs</code>。部分拷贝的文件中没有拷的条目，逐条列在各程序清单的末尾。</p>
+</details>
+
+<h3 id="s5-d">附录 D　术语表</h3>
+<details><summary>展开术语表</summary>
+<div class="tbl"><table>
+<thead><tr><th>术语</th><th>定义</th><th>首次定义</th></tr></thead>
+<tbody>
+<tr><td class="nw">段</td><td>cell 包把一次编码按代码职责切成的 A–H 八部分之一</td><td>1.1</td></tr>
+<tr><td class="nw">cell、cell 包</td><td>cell 是一个新进程，在测量窗口里只做一件事，使目标段占这个进程的绝大部分 CPU 时间；cell 包是包含这些 cell 及其采集脚本的测量工具包 <code>fastokens-034-cell-kit</code></td><td>1.1</td></tr>
+<tr><td class="nw">附加 token</td><td><code>tokenizer.json</code> 的 <code>added_tokens</code> 中列出、按原文整体匹配并直接换成 id 的字符串</td><td>1.1</td></tr>
+<tr><td class="nw">文本段</td><td>相邻附加 token 之间的普通文本</td><td>1.1</td></tr>
+<tr><td class="nw">切分片段</td><td>附加 token 切分输出的每一项，即一个附加 token 或一个文本段</td><td>1.1</td></tr>
+<tr><td class="nw">扫描器</td><td>fastokens 手写的预分词器，不经正则引擎，直接在 UTF-8 字节上复现预分词正则的边界</td><td>1.1</td></tr>
+<tr><td class="nw">预分词单元</td><td>预分词器切出的子串（pretoken），BPE 以它为单位输出 id</td><td>1.1</td></tr>
+<tr><td class="nw">BPE</td><td>字节对编码，按合并规则的优先级把字节逐步合并成词表中的 token</td><td>1.1</td></tr>
+<tr><td class="nw">结果数组</td><td>与 id 一同产生的 <code>type_ids</code> 和 <code>special_tokens_mask</code></td><td>1.1</td></tr>
+<tr><td class="nw">结果列表</td><td><code>Encoding.ids</code> 返回的 Python 整数列表</td><td>1.1</td></tr>
+<tr><td class="nw">段缓存</td><td>以文本段原文为键保存其 id 的缓存；本页程序都关闭它</td><td>1.1</td></tr>
+<tr><td class="nw">测量窗口</td><td>进程只运行测量循环的时间，起止为 <code>phases.jsonl</code> 中的 <code>measure START</code> 与 <code>measure END</code></td><td>1.1、1.4</td></tr>
+<tr><td class="nw">Teddy</td><td>aho-corasick 中的 SIMD 多模式预过滤算法，给出附加 token 的候选位置</td><td>1.2</td></tr>
+<tr><td class="nw">pretoken 缓存</td><td>每线程一个、以预分词单元的字节为键保存其 id 的缓存（<code>TL_FUSED_CACHE</code>），与段缓存无关</td><td>1.2</td></tr>
+<tr><td class="nw">bin cell、py cell</td><td>由 Rust 测量程序 <code>segcells</code> 运行的 cell；由 Python 驱动 <code>cell_runner.py</code> 运行的 cell</td><td>1.3</td></tr>
+<tr><td class="nw">原库</td><td>fastokens 0.3.4 加段缓存的源码，提交 <code>22979b9</code></td><td>1.3</td></tr>
+<tr><td class="nw">设置阶段、预热阶段</td><td>测量窗口之前的两个阶段：前者读输入、建分词器，后者把测量操作做一遍并计算摘要</td><td>1.1、1.4</td></tr>
+<tr><td class="nw">top-down</td><td>CPU 的分级瓶颈计数，按前端受限、后端受限、错误推测、退休累计，按进程计数、不带调用栈</td><td>1.4</td></tr>
+<tr><td class="nw">成分、达标</td><td>验证遍中目标段样本占窗口内全部样本的比例；不低于 80% 为达标</td><td>1.4</td></tr>
+<tr><td class="nw">角色（支配、混合）</td><td>支配：成分达标时进程级计数即目标段的计数；混合：计数连同各段的成分表一起报告</td><td>1.4</td></tr>
+<tr><td class="nw">计数遍、验证遍</td><td>只做进程级计数的运行；只采火焰图的运行</td><td>1.4</td></tr>
+<tr><td class="nw">挂接</td><td>对一个已在运行的进程号启动 perf</td><td>1.4</td></tr>
+<tr><td class="nw">配置 C</td><td>拷贝规则依据的固定配置：GLM-5.2 的 <code>tokenizer.json</code>；单线程、段缓存关、输入缓存关；<code>add_special_tokens=false</code>、<code>split_special_tokens=false</code></td><td>2.1</td></tr>
+<tr><td class="nw">桩函数</td><td>保留签名、函数体只用于占位的函数；本页的程序不使用</td><td>2.1</td></tr>
+<tr><td class="nw">启动检查</td><td>读 <code>tokenizer.json</code> 时核对是否为 GLM-5.2 的配置，不符即在设置阶段报错退出</td><td>2.1</td></tr>
+<tr><td class="nw">直接运行、采集方式</td><td>程序自己计时并打印结果表的运行方式；由 <code>capture_cells.sh</code> 启动程序并挂接 perf 的运行方式</td><td>2.2、3.1</td></tr>
+<tr><td class="nw">完整包</td><td>CPU 测试包 <code>dist-034-cpu-kit</code>，含流量生成链、GLM-5.2 的 <code>tokenizer.json</code> 与 fastokens 的轮子；采集方式要用它</td><td>2.3</td></tr>
+<tr><td class="nw">原轮子</td><td>完整包中 fastokens 0.3.4 加段缓存的 Python 轮子，原 py cell 使用它</td><td>2.3</td></tr>
+<tr><td class="nw">GIL</td><td>全局解释器锁，CPython 中同一时刻只允许一个线程执行字节码的互斥锁</td><td>2.3</td></tr>
+<tr><td class="nw">abi3</td><td>CPython 的稳定 ABI，只用受限 API 编译的模块可被不低于目标版本的 CPython 加载</td><td>2.3</td></tr>
+<tr><td class="nw">小整数、永生对象</td><td>CPython 预先创建并共享的取值不超过 256 的整数对象；引用计数固定不变的对象（3.12 起小整数属于此类）</td><td>2.3</td></tr>
+<tr><td class="nw">保真门限</td><td>新程序与原 cell 每遍时间中位数之比满足 |新 ÷ 原 − 1| ≤ 5%</td><td>2.3、3.3</td></tr>
+<tr><td class="nw">基线</td><td>同一台机器上原 cell 的每遍时间</td><td>3.3</td></tr>
+<tr><td class="nw">drain</td><td>测量窗口结束后的忙等，使进程号在外层脚本解除挂接时仍然存在，不计入结果</td><td>3.4</td></tr>
+</tbody></table></div>
+</details>
+
+<h3 id="s5-e">附录 E　出处与数字口径</h3>
+<details><summary>展开出处与数字口径</summary>
+<p>本页不给出计时数字（每遍时间、吞吐、保真比较的比值）；各程序在 aarch64 容器中按保真门限比较的结果写在各自 README 的第 6 节。源码行号对应原库提交 <code>22979b9</code>；钩子与 Rust 驱动的来源对应提交 <code>1b2b20d</code>；新文件的行号对应各程序目录下的 <code>src/</code>。</p>
+<div class="tbl"><table>
+<thead><tr><th>数</th><th>含义</th><th>出处与口径</th></tr></thead>
+<tbody>
+<tr><td class="nw">1024 条；265,119,614 字节</td><td><code>prod</code> 子集的请求数与 UTF-8 字节数</td><td>cell 包 <code>CONTRACT.zh-CN.md</code> 第 7 节</td></tr>
+<tr><td><code>47d39237a8afae19af61b97b5e820885db4ab9a89840621fc8e53e9ffa03a40f</code></td><td><code>prod</code> 的 <code>input.sha256</code>（式 (1)）</td><td>同上；各程序的 <code>expected.json</code></td></tr>
+<tr><td class="nw">71,349,531；<code>2963ad0289ff546fcd6404d55c0d2423</code></td><td>逐条编码的 token 数与 <code>ids_digest</code>（式 (2)）</td><td>同上</td></tr>
+<tr><td class="nw">849,552；589,957；259,595</td><td>一遍的切分片段数、其中的附加 token 数与文本段数</td><td>原 B-split 的 <code>measure.json</code>（设置阶段的统计）；b-split 的 README 第 1 节；589,957 = 849,552 − 259,595</td></tr>
+<tr><td class="nw">2451</td><td><code>prod</code> 中不同的文本段数</td><td>cell 包 <code>segcells/README_segcells.zh-CN.md</code> 第 5 节</td></tr>
+<tr><td class="nw">36；154827；154828</td><td>附加 token 数；<code>&lt;|user|&gt;</code> 与 <code>&lt;|assistant|&gt;</code> 的 id</td><td>GLM-5.2 <code>tokenizer.json</code> 的 <code>added_tokens</code></td></tr>
+<tr><td><code>19e773648cb4e65de8660ea6365e10acca112d42a854923df93db4a6f333a82d</code>；20,217,442 字节</td><td>GLM-5.2 <code>tokenizer.json</code> 的 sha256 与大小</td><td>cell 包 <code>CONTRACT.zh-CN.md</code> 第 1 节；gen-data 的 README</td></tr>
+<tr><td><code>d0d59254ae70ed5bafbed7d3823e66ea0719598f8cb6f3de7b799f89bec724b5</code>；<code>95de6fede57aba0287a080714d400a171c27c08aac490cddced68f6c1773ae83</code></td><td><code>seed0.jsonl</code> 与 <code>seed0.glm-5.2.prompts</code> 的参考 sha256</td><td>gen-data <code>data/EXPECTED_SHA256.txt</code>（取自完整包）</td></tr>
+<tr><td class="nw">seed 0；16；4；500,000；64</td><td>生成参数与每个客户端取的条数</td><td>完整包 <code>kit-tok/gen_workload.sh</code>；gen-data 的 README；cell 包 <code>CONTRACT.zh-CN.md</code> 第 7 节</td></tr>
+<tr><td class="nw">约 2.7 GB；约 3 GB</td><td>gen-data 输出目录的大小；要留出的磁盘空间</td><td>gen-data 的 README</td></tr>
+<tr><td class="nw">860 → 44；23,300 → 14,828；268 → 1,212</td><td><code>identity_segments</code>、<code>merge_with_atoms</code>、<code>ids</code> 的 getter（<code>__pymethod_get_py_ids__</code>）的机器码大小，单位字节</td><td>aarch64 产物的反汇编：前两项比较原 bin cell 的 <code>segcells</code> 与新程序的可执行文件，第三项比较原轮子与新程序的 <code>_native.abi3.so</code></td></tr>
+<tr><td class="nw">100.0%；99.5%；99.9%；100.0%</td><td>B-split、D-tokenize、D-prod、F-main 的目标段份额</td><td>没有硬件计数器的 aarch64 测试容器，验证遍事件为 <code>cpu-clock</code>（499 Hz），由 <code>capture_cells.sh</code> 第 8 步判定；方法核对，不是性能结论</td></tr>
+<tr><td class="nw">80%；60%</td><td>成分的判据</td><td>cell 包 README 第 4.1 节</td></tr>
+<tr><td class="nw">5%；5 次</td><td>保真门限；交替运行的次数</td><td>各程序 README 第 6 节</td></tr>
+<tr><td class="nw">32 KiB；256</td><td>释放 GIL 的输入长度；小整数的上界</td><td>绑定源码中的 <code>GIL_RELEASE_MIN_BYTES</code> 与 <code>u32_list</code></td></tr>
+<tr><td class="nw">7,134；7,158；7,115；29,598；451；2,052</td><td>各程序拷贝后的库、原库 <code>src/</code>（含测试）、新旧绑定的行数</td><td>对各文件计行数</td></tr>
+<tr><td class="nw">464 / 350 / 67 / 5 / 42 等</td><td>拷贝清单的条目统计</td><td>各程序 <code>COPY_LEDGER.zh-CN.md</code> 开头的统计</td></tr>
+<tr><td class="nw">1.98.1；0.25.1；1.1.4</td><td>rustc、pyo3、aho-corasick 的版本</td><td>各程序 <code>bin/&lt;arch&gt;/BUILD_ID.txt</code>、<code>lib/&lt;arch&gt;/BUILD_ID.txt</code> 与 <code>src/Cargo.lock</code>，与原产物相同</td></tr>
+<tr><td class="nw">10 秒；3 遍；1 遍；499 Hz</td><td><code>CELL_GO_WAIT_S</code> 与 <code>CELL_DRAIN_S</code> 的默认值；计数遍与验证遍的默认遍数；验证遍的默认采样频率</td><td>cell 包 <code>CONTRACT.zh-CN.md</code> 第 4 节与 README 第 6.3 节；<code>capture_cells.sh</code></td></tr>
+</tbody></table></div>
+</details>
+</section>
+
+</main>
+</div>
+
+<script>
+/* ================= 阅读器层 · 脚本(复用时整体复制,只改下面三个常量) ================= */
+(function(){
+"use strict";
+const DOC_ID = "fastokens-seg-programs";
+const LEGACY_KEYS = [];
+const FILE_STEM = "fastokens-seg-programs";
+
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
+const content = $("#content");
+const DOC_TITLE = document.title;
+const MKEY = "reader:" + DOC_ID + ":marks:v3";
+const COLORS = { yellow: "黄", green: "绿", blue: "蓝", pink: "粉" };
+const COLOR_IDS = Object.keys(COLORS);
+const CTX = 32;
+const UNDO_MS = 8000;
+const SKIP = "[data-noanno],svg,script,style,button,input,textarea,select";
+const SCOPE_NAME = { all: "全部", note: "仅批注", hl: "仅高亮" };
+const narrow = () => window.innerWidth <= 900;
+const coarse = () => window.matchMedia && matchMedia("(pointer: coarse)").matches;
+const reduceMotion = () => window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
+$("#doctitle").textContent = DOC_TITLE;
+
+/* ---------- 存储层:探测 localStorage,失败退回内存 ---------- */
+const store = (function(){
+  let ok = false; const mem = {};
+  try { const k = "__reader_probe__"; localStorage.setItem(k, "1"); ok = localStorage.getItem(k) === "1"; localStorage.removeItem(k); } catch (e) { ok = false; }
+  return {
+    ok,
+    get(k){ if (ok){ try { const v = localStorage.getItem(k); if (v !== null) return v; } catch (e) {} } return Object.prototype.hasOwnProperty.call(mem, k) ? mem[k] : null; },
+    set(k, v){ mem[k] = v; if (!ok) return false; try { localStorage.setItem(k, v); return true; } catch (e) { return false; } }
+  };
+})();
+function storageWarn(){ $("#storagebar").hidden = false; }
+if (!store.ok) storageWarn();
+
+/* ---------- 小工具 ---------- */
+const pad = n => String(n).padStart(2, "0");
+const nowISO = () => new Date().toISOString();
+function toISO(v){
+  if (typeof v === "number" && isFinite(v)) return new Date(v).toISOString();
+  if (typeof v === "string"){ const d = new Date(v); if (!isNaN(d)) return d.toISOString(); }
+  return null;
+}
+function fmtTime(iso){ const d = new Date(iso); if (isNaN(d)) return ""; return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`; }
+function stamp(){ const d = new Date(); return `${d.getFullYear()}${pad(d.getMonth()+1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}`; }
+const uid = () => "m" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+const isNote = m => m.note.trim().length > 0;
+function safeParse(s){ try { return JSON.parse(s); } catch (e) { return null; } }
+
+let toastTimer = null;
+function toast(msg, action){
+  const t = $("#toast"), b = $("#toastact");
+  $("#toastmsg").textContent = msg;
+  if (action){ b.hidden = false; b.textContent = action.label; b.onclick = () => { t.classList.remove("show"); action.run(); }; }
+  else { b.hidden = true; b.onclick = null; }
+  t.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove("show"), action ? UNDO_MS : 2600);
+}
+async function copyText(text){
+  try { await navigator.clipboard.writeText(text); return true; }
+  catch (e){
+    try { const ta = document.createElement("textarea"); ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0"; document.body.appendChild(ta); ta.select(); const r = document.execCommand("copy"); ta.remove(); return r; }
+    catch (e2){ return false; }
+  }
+}
+
+/* ---------- 明暗 ---------- */
+function isDark(){ const t = document.documentElement.dataset.theme; if (t) return t === "dark"; return window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches; }
+const savedTheme = store.get("reader:theme");
+if (savedTheme === "dark" || savedTheme === "light") document.documentElement.dataset.theme = savedTheme;
+$("#themebtn").addEventListener("click", () => { const next = isDark() ? "light" : "dark"; document.documentElement.dataset.theme = next; store.set("reader:theme", next); });
+
+/* ---------- 目录 ---------- */
+const tocLinks = [];
+$$("section.chap", content).forEach(sec => {
+  const li = document.createElement("li");
+  const row = document.createElement("div"); row.className = "row";
+  const fold = document.createElement("button"); fold.type = "button"; fold.className = "fold"; fold.textContent = "▶"; fold.setAttribute("aria-label", "展开或折叠小节");
+  const a = document.createElement("a"); a.href = "#" + sec.id; a.textContent = sec.dataset.title || sec.id;
+  row.append(fold, a); li.appendChild(row);
+  tocLinks.push({ el: sec, link: a, li });
+  const h3s = $$("h3[id]", sec);
+  if (h3s.length){
+    const ol = document.createElement("ol"); ol.className = "l3";
+    h3s.forEach(h => { const l = document.createElement("li"); const aa = document.createElement("a"); aa.href = "#" + h.id; aa.textContent = h.textContent; l.appendChild(aa); ol.appendChild(l); tocLinks.push({ el: h, link: aa, li, sub: true }); });
+    li.appendChild(ol);
+    fold.addEventListener("click", () => li.classList.toggle("open"));
+  } else fold.classList.add("empty");
+  $("#toclist").appendChild(li);
+});
+$("#tocall").addEventListener("click", e => {
+  const lis = $$("#toclist > li").filter(l => l.querySelector("ol"));
+  const anyClosed = lis.some(l => !l.classList.contains("open"));
+  lis.forEach(l => l.classList.toggle("open", anyClosed));
+  e.currentTarget.textContent = anyClosed ? "全部收起" : "全部展开";
+});
+const tocPref = store.get("reader:toc");
+if (tocPref === "collapsed" || (tocPref == null && narrow())) document.body.classList.add("toc-collapsed");
+$("#tocbtn").addEventListener("click", () => { const c = document.body.classList.toggle("toc-collapsed"); store.set("reader:toc", c ? "collapsed" : "open"); if (!c && narrow()) document.body.classList.remove("panel-open"); });
+$("#toc").addEventListener("click", e => { if (e.target.tagName === "A" && narrow()) document.body.classList.add("toc-collapsed"); });
+
+/* ---------- 标记栏开关 ---------- */
+const panelPref = store.get("reader:panel");
+if (panelPref === "open" ? !narrow() : (panelPref == null && window.innerWidth >= 1280)) document.body.classList.add("panel-open");
+$("#panelbtn").addEventListener("click", () => { const o = document.body.classList.toggle("panel-open"); store.set("reader:panel", o ? "open" : "closed"); if (o && narrow()) document.body.classList.add("toc-collapsed"); });
+
+/* ---------- 阅读进度与当前位置 ---------- */
+let ticking = false;
+function onScroll(){
+  const h = document.documentElement.scrollHeight - window.innerHeight;
+  const p = h > 0 ? Math.min(100, Math.max(0, Math.round(window.scrollY / h * 100))) : 100;
+  $("#progress").textContent = p + "%"; $("#progressbar").style.width = p + "%";
+  let cur = null;
+  for (const t of tocLinks){ if (t.el.getBoundingClientRect().top < 130) cur = t; else break; }
+  tocLinks.forEach(t => t.link.classList.toggle("active", t === cur));
+  if (cur && cur.sub) cur.li.classList.add("open");
+  ticking = false;
+}
+window.addEventListener("scroll", () => { if (!ticking){ ticking = true; requestAnimationFrame(onScroll); } }, { passive: true });
+window.addEventListener("resize", onScroll);
+
+/* ================= 标记:数据 ================= */
+let marks = [];
+function persist(){ const ok = store.set(MKEY, JSON.stringify(marks.map(stripRuntime))); if (!ok) storageWarn(); }
+function stripRuntime(m){ return { id: m.id, color: m.color, note: m.note, anchor: m.anchor, section: m.section, created: m.created, updated: m.updated }; }
+const findMark = id => marks.find(m => m.id === id);
+
+function buildRecord(id, color, note, start, end, quote, prefix, suffix, section, created, updated){
+  if (typeof quote !== "string" || !quote.trim() || typeof start !== "number" || !isFinite(start)) return null;
+  const s = Math.max(0, Math.floor(start));
+  const e = (typeof end === "number" && end > s) ? Math.floor(end) : s + quote.length;
+  const c = toISO(created) || nowISO();
+  return {
+    id: (typeof id === "string" && /^[\w-]{1,64}$/.test(id)) ? id : uid(),
+    color: COLOR_IDS.includes(color) ? color : "yellow",
+    note: typeof note === "string" ? note : (note == null ? "" : String(note)),
+    anchor: { start: s, end: e, quote, prefix: typeof prefix === "string" ? prefix.slice(-CTX) : "", suffix: typeof suffix === "string" ? suffix.slice(0, CTX) : "" },
+    section: (section && typeof section === "object") ? { id: String(section.id || "top"), title: String(section.title || "开篇") } : { id: "top", title: "开篇" },
+    created: c, updated: toISO(updated) || c
+  };
+}
+/* 把 v3、v2(reader-annotations)、讲义 B(lecture-annotations)的单条记录规范化成 v3 */
+function normItem(it){
+  if (!it || typeof it !== "object") return null;
+  if (it.anchor && typeof it.anchor === "object"){
+    const a = it.anchor;
+    return buildRecord(it.id, it.color, it.note, a.start, a.end, a.quote, a.prefix, a.suffix, it.section, it.created, it.updated);
+  }
+  if (typeof it.text === "string"){
+    return buildRecord(it.id, "yellow", it.note, it.start, it.end, it.text, "", "", it.section, it.created, it.updated);
+  }
+  const sec = it.sectionId ? { id: it.sectionId, title: it.sectionTitle } : it.section;
+  return buildRecord(it.id, it.color, it.note, it.start, it.end, it.quote, it.prefix, it.suffix, sec, it.created, it.updated);
+}
+function extractItems(data){
+  if (Array.isArray(data)) return { kind: "数组", items: data };
+  if (data && typeof data === "object"){
+    if (Array.isArray(data.marks)) return { kind: "reader-marks v3", items: data.marks };
+    if (Array.isArray(data.items)) return { kind: "reader-annotations(v2)", items: data.items };
+    if (Array.isArray(data.annotations)) return { kind: "lecture-annotations", items: data.annotations };
+  }
+  return null;
+}
+function loadMarks(){
+  const raw = store.get(MKEY);
+  if (raw != null){
+    const arr = safeParse(raw);
+    marks = Array.isArray(arr) ? arr.map(normItem).filter(Boolean) : [];
+    return 0;
+  }
+  for (const k of LEGACY_KEYS){
+    const r = store.get(k); if (!r) continue;
+    const ex = extractItems(safeParse(r)); if (!ex) continue;
+    marks = ex.items.map(normItem).filter(Boolean);
+    if (marks.length){ persist(); return marks.length; }
+  }
+  return 0;
+}
+
+/* ================= 标记:可标记文本、定位与包裹 ================= */
+function textNodes(){
+  const out = [];
+  const w = document.createTreeWalker(content, NodeFilter.SHOW_TEXT, { acceptNode(n){
+    const p = n.parentElement;
+    if (!p || !n.nodeValue) return NodeFilter.FILTER_REJECT;
+    return p.closest(SKIP) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+  }});
+  let n; while ((n = w.nextNode())) out.push(n);
+  return out;
+}
+const joinText = nodes => nodes.map(n => n.nodeValue).join("");
+function offsetOf(nodes, container, offset){
+  let total = 0;
+  if (container.nodeType === 3){
+    for (const t of nodes){ if (t === container) return total + Math.min(offset, t.nodeValue.length); total += t.nodeValue.length; }
+  }
+  const r = document.createRange();
+  try { r.setStart(container, offset); } catch (e) { return -1; }
+  r.collapse(true);
+  total = 0;
+  for (const t of nodes){ if (r.comparePoint(t, 0) >= 0) return total; total += t.nodeValue.length; }
+  return total;
+}
+function commonPrefixLen(a, b){ let i = 0; while (i < a.length && i < b.length && a[i] === b[i]) i++; return i; }
+function commonSuffixLen(a, b){ let i = 0; while (i < a.length && i < b.length && a[a.length-1-i] === b[b.length-1-i]) i++; return i; }
+function locate(m, text){
+  const a = m.anchor, q = a.quote;
+  if (text.slice(a.start, a.end) === q && text.slice(Math.max(0, a.start - a.prefix.length), a.start) === a.prefix && text.slice(a.end, a.end + a.suffix.length) === a.suffix) return a.start;
+  let best = -1, bestScore = -1, bestDist = Infinity, i = text.indexOf(q);
+  while (i !== -1){
+    const pre = text.slice(Math.max(0, i - a.prefix.length), i);
+    const suf = text.slice(i + q.length, i + q.length + a.suffix.length);
+    const score = commonSuffixLen(pre, a.prefix) + commonPrefixLen(suf, a.suffix);
+    const dist = Math.abs(i - a.start);
+    if (score > bestScore || (score === bestScore && dist < bestDist)){ best = i; bestScore = score; bestDist = dist; }
+    i = text.indexOf(q, i + 1);
+  }
+  return best;
+}
+function wrapRange(m, start, end){
+  const nodes = textNodes(); let pos = 0; const targets = [];
+  for (const n of nodes){
+    const len = n.nodeValue.length, ns = pos, ne = pos + len;
+    if (ne > start && ns < end) targets.push([n, Math.max(0, start - ns), Math.min(len, end - ns)]);
+    pos = ne; if (pos >= end) break;
+  }
+  const made = [];
+  for (const [n, a, b] of targets){
+    if (!/\S/.test(n.nodeValue.slice(a, b))) continue;
+    let node = n;
+    if (b < node.nodeValue.length) node.splitText(b);
+    if (a > 0) node = node.splitText(a);
+    const el = document.createElement("mark");
+    el.className = "mk"; el.dataset.mark = m.id; el.dataset.color = m.color;
+    node.parentNode.insertBefore(el, node); el.appendChild(node);
+    made.push(el);
+  }
+  if (made.length) made[made.length - 1].classList.add("tail");
+  made.forEach(el => el.classList.toggle("has-note", isNote(m)));
+  return made.length > 0;
+}
+const markEls = id => $$(`mark.mk[data-mark="${id}"]`, content);
+function unwrap(el){ const p = el.parentNode; while (el.firstChild) p.insertBefore(el.firstChild, el); p.removeChild(el); p.normalize(); }
+function unwrapId(id){ markEls(id).forEach(unwrap); }
+function unwrapAll(){
+  let els = $$("mark.mk", content);
+  while (els.length){ els.forEach(el => { if (el.parentNode) unwrap(el); }); els = $$("mark.mk", content); }
+}
+function refreshEls(m){ markEls(m.id).forEach(el => { el.dataset.color = m.color; el.classList.toggle("has-note", isNote(m)); }); }
+function applyAll(){
+  unwrapAll();
+  const text = joinText(textNodes());
+  const ordered = marks.slice().sort((x, y) => x.created < y.created ? -1 : x.created > y.created ? 1 : 0);
+  let moved = false;
+  const plan = ordered.map(m => ({ m, at: locate(m, text) }));
+  plan.forEach(({ m, at }) => {
+    if (at < 0){ m.orphan = true; return; }
+    if (at !== m.anchor.start){ m.anchor.start = at; m.anchor.end = at + m.anchor.quote.length; moved = true; }
+    m.orphan = !wrapRange(m, m.anchor.start, m.anchor.end);
+  });
+  return moved;
+}
+function sectionOfNode(node){
+  const el = node ? (node.nodeType === 1 ? node : node.parentElement) : null;
+  const sec = el && el.closest("section.chap");
+  return sec ? { id: sec.id, title: sec.dataset.title || sec.id } : { id: "top", title: "开篇" };
+}
+function currentSection(m){ const el = markEls(m.id)[0]; return el ? sectionOfNode(el) : m.section; }
+
+/* ================= 标记:选区 ================= */
+function selectionInfo(){
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
+  const r = sel.getRangeAt(0);
+  if (!content.contains(r.startContainer) || !content.contains(r.endContainer)) return null;
+  const nodes = textNodes(); const text = joinText(nodes);
+  let s = offsetOf(nodes, r.startContainer, r.startOffset), e = offsetOf(nodes, r.endContainer, r.endOffset);
+  if (s < 0 || e < 0 || e <= s) return null;
+  while (s < e && /\s/.test(text[s])) s++;
+  while (e > s && /\s/.test(text[e - 1])) e--;
+  if (e - s < 1) return null;
+  let pos = 0, first = null;
+  for (const n of nodes){ if (pos + n.nodeValue.length > s){ first = n; break; } pos += n.nodeValue.length; }
+  const rects = r.getClientRects(); const box = r.getBoundingClientRect();
+  return { start: s, end: e, quote: text.slice(s, e), prefix: text.slice(Math.max(0, s - CTX), s), suffix: text.slice(e, e + CTX),
+    section: sectionOfNode(first), firstRect: rects[0] || box, lastRect: rects[rects.length - 1] || box };
+}
+
+const selbar = $("#selbar"), pop = $("#pop"), editor = $("#editor"), dlg = $("#dlg");
+let pending = null, pointerDown = false, selTimer = null, lastColor = COLOR_IDS.includes(store.get("reader:lastColor")) ? store.get("reader:lastColor") : "yellow";
+function setLastColor(c){ lastColor = c; store.set("reader:lastColor", c); }
+
+function placeNear(el, rect, below){
+  el.hidden = false; el.style.visibility = "hidden"; el.style.left = "0px"; el.style.top = "0px";
+  const w = el.offsetWidth, h = el.offsetHeight, vw = document.documentElement.clientWidth;
+  let left = rect.left + window.scrollX + rect.width / 2 - w / 2;
+  left = Math.max(window.scrollX + 8, Math.min(left, window.scrollX + vw - w - 8));
+  const topbar = 52;
+  let top = below ? rect.bottom + window.scrollY + 10 : rect.top + window.scrollY - h - 10;
+  if (!below && rect.top - h - 10 < topbar + 6) top = rect.bottom + window.scrollY + 10;
+  el.style.left = left + "px"; el.style.top = top + "px"; el.style.visibility = "";
+}
+const uiOpen = el => !el.hidden;
+function hideSelbar(){ selbar.hidden = true; pending = null; }
+function hidePop(){ pop.hidden = true; pop.dataset.id = ""; }
+
+function evalSelection(){
+  if (pointerDown || uiOpen(editor) || dlg.classList.contains("show")) return;
+  const info = selectionInfo();
+  if (!info){ hideSelbar(); return; }
+  pending = info; hidePop();
+  const below = coarse();
+  placeNear(selbar, below ? info.lastRect : info.firstRect, below);
+}
+function scheduleSelection(ms){ clearTimeout(selTimer); selTimer = setTimeout(evalSelection, ms); }
+document.addEventListener("pointerdown", e => {
+  if (e.target.closest && e.target.closest("#selbar,#pop,#editor,#dlg,#toast")) return;
+  pointerDown = true; hidePop();
+}, true);
+document.addEventListener("pointerup", () => { if (pointerDown){ pointerDown = false; scheduleSelection(20); } }, true);
+document.addEventListener("pointercancel", () => { pointerDown = false; }, true);
+document.addEventListener("selectionchange", () => scheduleSelection(coarse() ? 350 : 140));
+selbar.addEventListener("mousedown", e => e.preventDefault());
+pop.addEventListener("mousedown", e => { if (!e.target.closest("textarea")) e.preventDefault(); });
+
+/* ================= 标记:创建、修改、删除 ================= */
+function createMark(info, color, note){
+  const t = nowISO();
+  const m = { id: uid(), color, note: note || "", anchor: { start: info.start, end: info.end, quote: info.quote, prefix: info.prefix, suffix: info.suffix }, section: info.section, created: t, updated: t };
+  m.orphan = !wrapRange(m, info.start, info.end);
+  marks.push(m); setLastColor(color); persist(); renderPanel();
+  const s = window.getSelection(); if (s) s.removeAllRanges();
+  hideSelbar();
+  return m;
+}
+selbar.addEventListener("click", e => {
+  const sw = e.target.closest(".sw");
+  if (sw && pending){ const m = createMark(pending, sw.dataset.color, ""); toast(`已高亮（${COLORS[m.color]}）`); return; }
+  if (e.target.closest("#selnote") && pending) openEditor({ create: pending });
+});
+function changeColor(m, c){
+  if (m.color === c) return;
+  m.color = c; m.updated = nowISO(); setLastColor(c); refreshEls(m); persist(); renderPanel();
+}
+function deleteMarks(list, label){
+  const ids = new Set(list.map(m => m.id));
+  ids.forEach(unwrapId);
+  const removed = marks.filter(m => ids.has(m.id));
+  marks = marks.filter(m => !ids.has(m.id));
+  persist(); renderPanel(); hidePop();
+  toast(label, { label: "撤销", run: () => { marks = marks.concat(removed); applyAll(); persist(); renderPanel(); toast(`已恢复 ${removed.length} 条`); } });
+}
+function openPop(m, anchorEl){
+  hideSelbar();
+  pop.dataset.id = m.id;
+  $$(".sw", pop).forEach(b => b.setAttribute("aria-pressed", String(b.dataset.color === m.color)));
+  $("#popnote").textContent = isNote(m) ? "编辑批注" : "补写批注";
+  const body = $("#popbody"); body.hidden = !isNote(m); body.textContent = m.note;
+  placeNear(pop, anchorEl.getBoundingClientRect(), true);
+}
+pop.addEventListener("click", e => {
+  const m = findMark(pop.dataset.id); if (!m) return;
+  const sw = e.target.closest(".sw");
+  if (sw){ changeColor(m, sw.dataset.color); $$(".sw", pop).forEach(b => b.setAttribute("aria-pressed", String(b.dataset.color === m.color))); return; }
+  if (e.target.closest("#popnote")){ hidePop(); openEditor({ edit: m }); return; }
+  if (e.target.closest("#popdel")) deleteMarks([m], isNote(m) ? "已删除一条批注" : "已删除一条高亮");
+});
+content.addEventListener("click", e => {
+  const el = e.target.closest && e.target.closest("mark.mk"); if (!el) return;
+  const s = window.getSelection(); if (s && !s.isCollapsed) return;
+  const m = findMark(el.dataset.mark); if (!m) return;
+  openPop(m, el);
+  const card = $(`.card[data-id="${m.id}"]`);
+  $$(".card.focus").forEach(c => c.classList.remove("focus"));
+  if (card && document.body.classList.contains("panel-open")){ card.classList.add("focus"); card.scrollIntoView({ block: "nearest" }); }
+});
+
+/* 编辑框 */
+let editing = null, edColor = "yellow";
+function setEdColor(c){ edColor = c; $$(".sw", editor).forEach(b => b.setAttribute("aria-pressed", String(b.dataset.color === c))); }
+function openEditor(opt){
+  hideSelbar(); hidePop();
+  editing = opt;
+  const src = opt.edit ? opt.edit.anchor.quote : opt.create.quote;
+  const q = src.replace(/\s+/g, " ");
+  $("#edq").textContent = q.length > 160 ? q.slice(0, 160) + "……" : q;
+  $("#edtext").value = opt.edit ? opt.edit.note : "";
+  $("#eddel").hidden = !opt.edit;
+  setEdColor(opt.edit ? opt.edit.color : lastColor);
+  let rect;
+  if (opt.create) rect = opt.create.lastRect;
+  else { const el = markEls(opt.edit.id)[0]; rect = el ? el.getBoundingClientRect() : { left: window.innerWidth / 2 - 1, width: 2, top: 120, bottom: 140 }; }
+  placeNear(editor, rect, true);
+  const er = editor.getBoundingClientRect();
+  if (er.bottom > window.innerHeight - 8) window.scrollBy({ top: er.bottom - window.innerHeight + 16, behavior: reduceMotion() ? "auto" : "smooth" });
+  setTimeout(() => $("#edtext").focus({ preventScroll: true }), 0);
+}
+function closeEditor(){ editor.hidden = true; editing = null; }
+editor.addEventListener("click", e => { const sw = e.target.closest(".sw"); if (sw) setEdColor(sw.dataset.color); });
+$("#edcancel").addEventListener("click", closeEditor);
+$("#eddel").addEventListener("click", () => { if (editing && editing.edit){ const m = editing.edit; closeEditor(); deleteMarks([m], isNote(m) ? "已删除一条批注" : "已删除一条高亮"); } });
+$("#edtext").addEventListener("keydown", e => { if ((e.ctrlKey || e.metaKey) && e.key === "Enter"){ e.preventDefault(); $("#edsave").click(); } });
+$("#edsave").addEventListener("click", () => {
+  if (!editing) return;
+  const text = $("#edtext").value.replace(/\s+$/, "");
+  if (editing.edit){
+    const m = editing.edit; const was = isNote(m);
+    m.note = text; m.color = edColor; m.updated = nowISO(); setLastColor(edColor);
+    refreshEls(m); persist(); renderPanel(); closeEditor();
+    toast(was && !isNote(m) ? "批注文字已清空，这条标记现在是高亮" : "已保存");
+  } else {
+    const info = editing.create; closeEditor();
+    const m = createMark(info, edColor, text);
+    toast(isNote(m) ? "已保存批注" : "没有填写文字，已保存为高亮");
+    if (isNote(m) && !narrow()) document.body.classList.add("panel-open");
+  }
+});
+document.addEventListener("mousedown", e => {
+  if (uiOpen(editor) && !editor.contains(e.target) && !(e.target.closest && e.target.closest("#toast"))){
+    if (!$("#edtext").value.trim() || (editing && editing.edit && $("#edtext").value === editing.edit.note)) closeEditor();
+  }
+});
+
+/* 快捷键 */
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape"){
+    if (dlg.classList.contains("show")) closeDlg();
+    else if (uiOpen(editor)) closeEditor();
+    else if (uiOpen(pop)) hidePop();
+    else if (uiOpen(selbar)){ hideSelbar(); const s = getSelection(); if (s) s.removeAllRanges(); }
+    return;
+  }
+  if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+  const ae = document.activeElement;
+  if (ae && (/^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName) || ae.isContentEditable)) return;
+  if (uiOpen(editor) || dlg.classList.contains("show")) return;
+  const k = e.key.toLowerCase();
+  if (!["h", "n", "1", "2", "3", "4"].includes(k)) return;
+  const info = selectionInfo(); if (!info) return;
+  e.preventDefault();
+  if (k === "n") openEditor({ create: info });
+  else { const m = createMark(info, k === "h" ? lastColor : COLOR_IDS[+k - 1], ""); toast(`已高亮（${COLORS[m.color]}）`); }
+});
+
+/* ================= 标记栏 ================= */
+let filter = "all";
+const byPos = (x, y) => (x.orphan ? 1 : 0) - (y.orphan ? 1 : 0) || x.anchor.start - y.anchor.start;
+function filtered(){ return marks.filter(m => filter === "all" || (filter === "note") === isNote(m)); }
+function renderPanel(){
+  const nNote = marks.filter(isNote).length;
+  $("#markcount").textContent = marks.length;
+  $('[data-n="all"]').textContent = marks.length; $('[data-n="note"]').textContent = nNote; $('[data-n="hl"]').textContent = marks.length - nNote;
+  $$(".tabs button").forEach(b => b.setAttribute("aria-selected", String(b.dataset.filter === filter)));
+  resetClear();
+  const list = $("#list"); list.textContent = "";
+  const items = filtered().sort(byPos);
+  if (!items.length){
+    const d = document.createElement("div"); d.className = "empty";
+    d.textContent = marks.length ? "当前筛选下没有标记。" : "还没有标记。在正文里选中一段文字，点色块直接高亮，或点「写批注」记录想法。";
+    list.appendChild(d); return;
+  }
+  items.forEach(m => {
+    const c = document.createElement("div"); c.className = "card" + (m.orphan ? " orphan" : ""); c.dataset.id = m.id; c.dataset.color = m.color; c.tabIndex = 0; c.setAttribute("role", "button");
+    const sec = document.createElement("div"); sec.className = "sec";
+    const st = document.createElement("span"); st.textContent = currentSection(m).title;
+    const kind = document.createElement("span"); kind.className = m.orphan ? "lost" : "";
+    kind.textContent = m.orphan ? "未能定位到原文" : (isNote(m) ? "批注" : "高亮") + "·" + COLORS[m.color];
+    sec.append(st, kind);
+    const q = document.createElement("div"); q.className = "q"; const qs = document.createElement("span");
+    const qt = m.anchor.quote.replace(/\s+/g, " "); qs.textContent = qt.length > 160 ? qt.slice(0, 160) + "……" : qt; q.appendChild(qs);
+    c.append(sec, q);
+    if (isNote(m)){ const b = document.createElement("div"); b.className = "body"; b.textContent = m.note; c.appendChild(b); }
+    const meta = document.createElement("div"); meta.className = "meta";
+    const tm = document.createElement("span"); tm.textContent = fmtTime(m.updated);
+    const acts = document.createElement("span");
+    const b1 = document.createElement("button"); b1.type = "button"; b1.dataset.act = "note"; b1.textContent = isNote(m) ? "编辑" : "补写批注";
+    const b2 = document.createElement("button"); b2.type = "button"; b2.dataset.act = "del"; b2.textContent = "删除";
+    acts.append(b1, b2); meta.append(tm, acts); c.appendChild(meta);
+    list.appendChild(c);
+  });
+}
+$("#list").addEventListener("click", e => {
+  const c = e.target.closest(".card"); if (!c) return;
+  const m = findMark(c.dataset.id); if (!m) return;
+  const act = e.target.dataset && e.target.dataset.act;
+  if (act === "del"){ deleteMarks([m], isNote(m) ? "已删除一条批注" : "已删除一条高亮"); return; }
+  if (act === "note"){ if (narrow()) document.body.classList.remove("panel-open"); jumpTo(m.id, true); openEditor({ edit: m }); return; }
+  jumpTo(m.id);
+});
+$("#list").addEventListener("keydown", e => { if ((e.key === "Enter" || e.key === " ") && e.target.classList.contains("card")){ e.preventDefault(); jumpTo(e.target.dataset.id); } });
+$$(".tabs button").forEach(b => b.addEventListener("click", () => { filter = b.dataset.filter; renderPanel(); }));
+function jumpTo(id, silent){
+  const els = markEls(id);
+  if (!els.length){ if (!silent) toast("这条标记未能定位到原文"); return; }
+  let d = els[0].closest("details"); while (d){ d.open = true; d = d.parentElement && d.parentElement.closest("details"); }
+  els[0].scrollIntoView({ block: "center", behavior: (reduceMotion() || silent) ? "auto" : "smooth" });
+  els.forEach(el => { el.classList.remove("flash"); void el.offsetWidth; el.classList.add("flash"); });
+  if (narrow() && !silent) document.body.classList.remove("panel-open");
+}
+
+/* 清空:页内二次确认 */
+const clearBtn = $("#btnclear"); let clearArm = null;
+function clearLabel(){ return { all: "清空全部", note: "清空批注", hl: "清空高亮" }[filter]; }
+function resetClear(){ clearTimeout(clearArm); clearArm = null; clearBtn.classList.remove("armed"); clearBtn.textContent = clearLabel(); }
+clearBtn.addEventListener("click", () => {
+  const targets = filtered();
+  if (!targets.length){ toast("当前筛选下没有标记"); return; }
+  if (!clearArm){ clearBtn.textContent = `再点一次，清空 ${targets.length} 条`; clearBtn.classList.add("armed"); clearArm = setTimeout(resetClear, 4000); return; }
+  resetClear();
+  deleteMarks(targets, `已清空 ${targets.length} 条`);
+});
+
+/* ================= 导出与导入 ================= */
+let dlNS = null;
+async function saveFile(name, text, mime){
+  if (dlNS){
+    try { await dlNS.save({ filename: name, data: text }); toast("已保存"); return; }
+    catch (e){
+      const code = e && e.code;
+      if (code === "declined"){ toast("已取消保存"); return; }
+      if (code === "rate_limited"){ toast("已有一个保存确认框没有处理，请稍后再试"); return; }
+    }
+  }
+  try {
+    const url = URL.createObjectURL(new Blob([text], { type: mime }));
+    const a = document.createElement("a"); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 3000);
+    toast("已发起下载；如果没有出现文件，请用「复制全文」");
+  } catch (e){ toast("当前环境无法保存文件，请用「复制全文」"); }
+}
+function scoped(scope){ return marks.filter(m => scope === "all" || (scope === "note") === isNote(m)); }
+function timeLine(m){ return m.updated !== m.created ? `记录于 ${fmtTime(m.created)}，修改于 ${fmtTime(m.updated)}` : `记录于 ${fmtTime(m.created)}`; }
+function buildMarkdown(scope){
+  const list = scoped(scope);
+  const located = list.filter(m => !m.orphan).sort(byPos);
+  const orphans = list.filter(m => m.orphan).sort((x, y) => x.created < y.created ? -1 : 1);
+  const nNote = list.filter(isNote).length;
+  const L = [`# 标记：${DOC_TITLE}`, "", `导出于 ${fmtTime(nowISO())}。范围：${SCOPE_NAME[scope]}。批注 ${nNote} 条，高亮 ${list.length - nNote} 条${orphans.length ? `，其中 ${orphans.length} 条未能定位到原文` : ""}。`, ""];
+  if (!list.length){ L.push("（当前范围内没有标记）"); return L.join("\n"); }
+  let no = 0;
+  const one = m => {
+    no++;
+    L.push(`### ${no}. ${isNote(m) ? "批注" : "高亮"}（${COLORS[m.color]}）`, "");
+    m.anchor.quote.split(/\n+/).map(s => s.trim()).filter(Boolean).forEach(s => L.push("> " + s));
+    L.push("");
+    if (isNote(m)) L.push(m.note.trim(), "");
+    L.push(`*${timeLine(m)}*`, "");
+  };
+  const order = $$("section.chap", content).map(s => s.id);
+  const groups = [];
+  located.forEach(m => {
+    const sec = currentSection(m);
+    let g = groups.find(x => x.id === sec.id);
+    if (!g){ g = { id: sec.id, title: sec.title, items: [] }; groups.push(g); }
+    g.items.push(m);
+  });
+  groups.sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
+  groups.forEach(g => { L.push("---", "", `## ${g.title}`, ""); g.items.forEach(one); });
+  if (orphans.length){ L.push("---", "", "## 未能定位到原文的标记", "", "讲义改版后，下面这些标记引用的原文已经找不到对应位置。", ""); orphans.forEach(one); }
+  return L.join("\n");
+}
+function buildJSON(scope){
+  return JSON.stringify({ format: "reader-marks", version: 3, doc: { id: DOC_ID, title: DOC_TITLE }, exported: nowISO(), scope,
+    marks: scoped(scope).sort(byPos).map(m => ({ id: m.id, kind: isNote(m) ? "note" : "highlight", color: m.color, note: m.note, anchor: m.anchor, section: m.section, created: m.created, updated: m.updated })) }, null, 2);
+}
+function importText(raw){
+  const data = safeParse(raw);
+  if (data === null) return { error: "粘贴的内容不是合法的 JSON。" };
+  const ex = extractItems(data);
+  if (!ex) return { error: "没有找到标记数组。支持的格式：reader-marks v3（marks）、reader-annotations v2（items）、lecture-annotations（annotations）。" };
+  const text = joinText(textNodes());
+  let added = 0, updated = 0, skipped = 0, invalid = 0;
+  ex.items.forEach(rawItem => {
+    const it = normItem(rawItem);
+    if (!it){ invalid++; return; }
+    const same = findMark(it.id);
+    if (same){
+      if (it.updated > same.updated){ Object.assign(same, { color: it.color, note: it.note, anchor: it.anchor, section: it.section, updated: it.updated }); updated++; }
+      else skipped++;
+      return;
+    }
+    const at = locate(it, text);
+    const dup = !isNote(it) && marks.some(m => !isNote(m) && m.color === it.color && m.anchor.quote === it.anchor.quote && m.anchor.start === (at >= 0 ? at : it.anchor.start));
+    if (dup){ skipped++; return; }
+    marks.push(it); added++;
+  });
+  applyAll(); persist(); renderPanel();
+  const orphan = marks.filter(m => m.orphan).length;
+  const docId = data && !Array.isArray(data) ? (data.doc && typeof data.doc === "object" ? data.doc.id : data.doc) : null;
+  return { kind: ex.kind, added, updated, skipped, invalid, orphan, foreign: (typeof docId === "string" && docId !== DOC_ID) ? docId : null };
+}
+
+let dlgMode = "export", expFmt = "md", expScope = "all";
+function setSeg(seg, v){ $$("button", seg).forEach(b => b.setAttribute("aria-pressed", String(b.dataset.v === v))); }
+function refreshExport(){ $("#dlgtext").value = expFmt === "md" ? buildMarkdown(expScope) : buildJSON(expScope); }
+function openDlg(mode){
+  dlgMode = mode; hideSelbar(); hidePop(); closeEditor();
+  const hint = $("#dlghint"); hint.classList.remove("err");
+  if (mode === "export"){
+    $("#dlgtitle").textContent = "导出标记"; $("#dlgopts").hidden = false;
+    $("#dlgtext").readOnly = true; setSeg($("#segfmt"), expFmt); setSeg($("#segscope"), expScope); refreshExport();
+    hint.textContent = "Markdown 用于阅读和复习；JSON 保留全部定位信息，用于备份和导入。";
+    $("#dlgcopy").textContent = "复制全文"; $("#dlgmain").textContent = "保存为文件";
+  } else {
+    $("#dlgtitle").textContent = "导入标记"; $("#dlgopts").hidden = true;
+    $("#dlgtext").readOnly = false; $("#dlgtext").value = "";
+    hint.textContent = "粘贴之前导出的 JSON，或点「选择文件」。导入只新增和更新，不会删除现有标记。";
+    $("#dlgcopy").textContent = "选择文件"; $("#dlgmain").textContent = "导入";
+  }
+  dlg.classList.add("show");
+  setTimeout(() => (mode === "import" ? $("#dlgtext") : $("#dlgmain")).focus(), 0);
+}
+function closeDlg(){ dlg.classList.remove("show"); }
+$("#btnexport").addEventListener("click", () => openDlg("export"));
+$("#btnimport").addEventListener("click", () => openDlg("import"));
+$("#segfmt").addEventListener("click", e => { const b = e.target.closest("button"); if (!b) return; expFmt = b.dataset.v; setSeg($("#segfmt"), expFmt); refreshExport(); });
+$("#segscope").addEventListener("click", e => { const b = e.target.closest("button"); if (!b) return; expScope = b.dataset.v; setSeg($("#segscope"), expScope); refreshExport(); });
+$("#dlgclose").addEventListener("click", closeDlg);
+dlg.addEventListener("click", e => { if (e.target === dlg) closeDlg(); });
+$("#dlgcopy").addEventListener("click", async () => {
+  if (dlgMode === "import"){ $("#impfile").click(); return; }
+  toast(await copyText($("#dlgtext").value) ? "已复制到剪贴板" : "复制失败，请在文本框里手动全选复制");
+});
+function runImport(raw){
+  const r = importText(raw); const hint = $("#dlghint");
+  if (r.error){ hint.textContent = r.error; hint.classList.add("err"); return; }
+  hint.classList.remove("err");
+  hint.textContent = `导入完成（格式：${r.kind}）。新增 ${r.added} 条，更新 ${r.updated} 条，跳过 ${r.skipped} 条，无效 ${r.invalid} 条；当前共有 ${r.orphan} 条未能定位到原文。` + (r.foreign ? ` 注意：文件来自另一份讲义（编号 ${r.foreign}）。` : "");
+  toast(`导入完成：新增 ${r.added} 条，更新 ${r.updated} 条`);
+}
+$("#dlgmain").addEventListener("click", () => {
+  if (dlgMode === "import"){ runImport($("#dlgtext").value); return; }
+  const ext = expFmt === "md" ? "md" : "json";
+  const scopeTag = { all: "全部", note: "批注", hl: "高亮" }[expScope];
+  saveFile(`${FILE_STEM}-标记-${scopeTag}-${stamp()}.${ext}`, $("#dlgtext").value, ext === "md" ? "text/markdown" : "application/json");
+});
+$("#impfile").addEventListener("change", e => {
+  const f = e.target.files && e.target.files[0]; if (!f) return;
+  const rd = new FileReader();
+  rd.onload = () => { $("#dlgtext").value = rd.result; runImport(rd.result); };
+  rd.onerror = () => { $("#dlghint").textContent = "读取文件失败。"; $("#dlghint").classList.add("err"); };
+  rd.readAsText(f); e.target.value = "";
+});
+
+/* ================= 启动 ================= */
+const migrated = loadMarks();
+if (applyAll()) persist();
+renderPanel(); onScroll();
+if (migrated) toast(`已从旧版数据迁移 ${migrated} 条标记`);
+window.__reader = { get marks(){ return marks; }, applyAll, importText, buildMarkdown, buildJSON, locate, textNodes, joinText, createMark, selectionInfo };
+})();
+</script>
+</body>
+</html>

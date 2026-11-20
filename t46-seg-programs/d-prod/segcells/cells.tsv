@@ -1,0 +1,2 @@
+id	type	args	cell	config	input	pool	spin_us	op	target	role
+D-prod.seg-off-t46	bin	-	D-prod	seg-off-t46	prod	off		encode	ABD	mixed

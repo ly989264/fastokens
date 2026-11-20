@@ -1,0 +1,10 @@
+# build and package outputs (scripts/build_prog.sh, scripts/pack.sh, gen-data)
+/*/bin/
+/*/lib/
+/*/segcells/aarch64/
+/*/segcells/x86_64/
+/*/MANIFEST.sha256
+/dist/
+/.build/
+/t46-data/
+.DS_Store

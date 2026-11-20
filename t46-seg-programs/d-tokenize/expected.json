@@ -1,0 +1,12 @@
+{
+ "format": "fastokens-cell-expected",
+ "version": 1,
+ "note": "the original cell's results for the real-traffic subset prod (the cell kit's expected.json, prod entry): input sha256, first-pass ids digest, tokens per iteration",
+ "inputs": {
+  "prod": {
+   "input_sha256": "47d39237a8afae19af61b97b5e820885db4ab9a89840621fc8e53e9ffa03a40f",
+   "ids_digest": "2963ad0289ff546fcd6404d55c0d2423",
+   "tokens_per_iteration": 71349531
+  }
+ }
+}

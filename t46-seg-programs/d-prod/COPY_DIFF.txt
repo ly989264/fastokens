@@ -1,0 +1,1777 @@
+# d-prod: 有改动的条目与原文的逐行差异（unified diff，- 为原文，+ 为本程序）
+
+--- 22979b9 src/added_tokens.rs:19-85
++++ src/core/src/added_tokens.rs:8-54
+@@ -1,3 +1,2 @@
+ pub struct AddedTokens {
+-    daac: DoubleArrayAhoCorasick<u32>,
+     /// The same patterns, leftmost-longest, for the prefiltered paths: a text
+@@ -10,13 +9,2 @@
+     ac_ids: Vec<u32>,
+-    /// Split a sequential text with one `ac` search rather than prefilter
+-    /// candidates + anchored checks: for a large token set (DeepSeek's 1283,
+-    /// Kimi's 256), whose few shared prefixes make most candidates real matches.
+-    /// A small set (GLM's 36 — `<|…|>`, `[MASK]`, `/nothink`) keeps the
+-    /// prefilter, whose fingerprints reject its frequent false candidates
+-    /// (`<|` of other templates, `/` in paths) more cheaply.
+-    ac_scan: bool,
+-    /// The entries this set was compiled from. Kept because compilation is
+-    /// lossy — `normalized` is not represented in the matcher — so an extended
+-    /// set cannot be rebuilt from the fields below.
+-    configs: Vec<AddedTokenConfig>,
+     /// Token lengths (in bytes) indexed by token ID, for matched tokens only.
+@@ -24,4 +12,2 @@
+     token_lens: Vec<usize>,
+-    /// Per-ID match flags, indexed by token ID; all `false` for non-added IDs.
+-    flags: Vec<MatchFlags>,
+     /// First bytes of the added tokens not covered by [`Self::finders`]: a SIMD
+@@ -52,4 +38,2 @@
+     finders: Vec<memchr::memmem::Finder<'static>>,
+-    /// Whether [`Self::candidates`] applies (else the automaton scans everything).
+-    prefilter: bool,
+     /// A packed SIMD (Teddy) searcher over the distinct token prefixes of
+@@ -60,8 +44,4 @@
+     teddy: Option<aho_corasick::packed::Searcher>,
+-    /// Mapping from token ID to token content string.
+-    id_to_content: HashMap<u32, String>,
+     /// Reverse mapping: token content string → token ID.
+     content_to_id: HashMap<String, u32>,
+-    /// Set of token IDs marked as special (e.g. BOS/EOS).
+-    special_ids: HashSet<u32>,
+ }
+
+--- 22979b9 src/added_tokens.rs:126-286
++++ src/core/src/added_tokens.rs:77-219
+@@ -10,7 +10,2 @@
+         let mut token_lens = vec![0usize; (max_id + 1) as usize];
+-        let mut flags = vec![MatchFlags::default(); (max_id + 1) as usize];
+-
+-        let mut id_to_content = HashMap::with_capacity(configs.len());
+-        let mut special_ids = HashSet::new();
+-
+         let mut content_to_id = HashMap::with_capacity(configs.len());
+@@ -21,12 +16,3 @@
+                 token_lens[c.id as usize] = c.content.len();
+-                flags[c.id as usize] = MatchFlags {
+-                    lstrip: c.lstrip,
+-                    rstrip: c.rstrip,
+-                    single_word: c.single_word,
+-                };
+-                id_to_content.insert(c.id, c.content.clone());
+                 content_to_id.insert(c.content.clone(), c.id);
+-                if c.special {
+-                    special_ids.insert(c.id);
+-                }
+                 (c.content.as_str(), c.id)
+@@ -42,6 +28,2 @@
+         let ac_scan = patterns.len() >= AC_SCAN_MIN_TOKENS;
+-        let daac = DoubleArrayAhoCorasickBuilder::new()
+-            .match_kind(daachorse::MatchKind::LeftmostLongest)
+-            .build_with_values(patterns)
+-            .map_err(|e| format!("error building added-tokens DAAC: {e}"))?;
+ 
+@@ -128,2 +110,9 @@
+         let prefilter = start_bytes.len() <= 3 && !(finders.is_empty() && start_bytes.is_empty());
++        // t46: only the prefiltered, non-`ac_scan` split of a small token set is
++        // copied (GLM-5.2's 36 tokens); refuse a set that needs another path.
++        if ac_scan || !prefilter {
++            return Err("this program contains only the added-token split GLM-5.2's tokens use \
++                        (a prefiltered split of fewer than AC_SCAN_MIN_TOKENS tokens)"
++                .to_string());
++        }
+         let teddy = if quad.is_empty() {
+@@ -141,9 +130,5 @@
+         Ok(Some(Self {
+-            daac,
+             ac,
+             ac_ids,
+-            ac_scan,
+-            configs: configs.to_vec(),
+             token_lens,
+-            flags,
+             start_bytes,
+@@ -154,7 +139,4 @@
+             finders,
+-            prefilter,
+             teddy,
+-            id_to_content,
+             content_to_id,
+-            special_ids,
+         }))
+
+--- 22979b9 src/added_tokens.rs:373-416
++++ src/core/src/added_tokens.rs:231-252
+@@ -7,30 +7,8 @@
+     ) -> Option<Vec<Segment<'a>>> {
+-        // When there are few distinct start bytes, use SIMD memchr to skip
+-        // positions that cannot start any added token. This avoids scanning
+-        // the full input through the Aho-Corasick automaton.
+-        if !self.prefilter && self.teddy.is_none() {
+-            return Some(self.split_full_scan(input, skip_special));
+-        }
++        // t46: GLM-5.2's 36 added tokens keep the prefilter (checked in
++        // `from_configs`) and the pool is off, so the full-scan, parallel and
++        // `ac_scan` paths are not copied; Teddy or, where it does not build on the
++        // CPU, the first-byte candidates remain.
+         let n = input.len();
+-        let threads = crate::fanout::threads();
+-        let hits = if n >= PARALLEL_SPLIT_MIN && threads > 1 {
+-            // Large input: verify the candidates of byte ranges in parallel (each
+-            // match check reads only a short window of the text); only ordering
+-            // them into segments is sequential.
+-            let ranges = threads.min(n / (PARALLEL_SPLIT_MIN / 2));
+-            let per = n.div_ceil(ranges);
+-            let parts = crate::fanout::map(ranges, |i| {
+-                let (lo, hi) = (i * per, ((i + 1) * per).min(n));
+-                self.hits(input, self.candidates(input.as_bytes(), lo, hi))
+-            });
+-            parts.concat()
+-        } else if self.ac_scan {
+-            // Leftmost-longest non-overlapping matches: the resolution
+-            // `segments_from_hits` applies (a skipped special still consumes its
+-            // span, as a match here does).
+-            self.ac
+-                .find_iter(input)
+-                .map(|m| (m.start(), m.end(), self.ac_ids[m.pattern().as_usize()]))
+-                .collect()
+-        } else if let Some(t) = &self.teddy {
++        let hits = if let Some(t) = &self.teddy {
+             self.hits(input, Self::teddy_candidates(t, input.as_bytes(), 0, n))
+
+--- 22979b9 src/added_tokens.rs:547-587
++++ src/core/src/added_tokens.rs:383-421
+@@ -6,3 +6,3 @@
+         hits: &[(usize, usize, u32)],
+-        skip_special: bool,
++        _skip_special: bool,
+     ) -> Vec<Segment<'a>> {
+@@ -19,8 +19,6 @@
+             scan_from = end;
+-            if skip_special && self.is_special(id) {
+-                continue;
+-            }
+-            let Some((start, end)) = self.resolve_match(input, id, pos, end, prev_end) else {
+-                continue;
+-            };
++            // t46: GLM-5.2's added tokens are all non-single-word, no lstrip, no
++            // rstrip (checked at startup), so `resolve_match` returns the match
++            // as it is; `skip_special` is false (policy All).
++            let (start, end) = (pos, end);
+             if start > prev_end {
+
+--- 22979b9 src/json_structs.rs:88-107
++++ src/core/src/json_structs.rs:32-42
+@@ -2,5 +2,6 @@
+ ///
+-/// The five pipeline steps are deserialized into typed enums. Any other
+-/// top-level keys (e.g. `version`) are captured in [`extra`](Self::extra).
+-#[derive(Debug, Deserialize)]
++/// t46: only the added tokens and the model are deserialized; the other top-level
++/// keys (normalizer, pre_tokenizer, post_processor, decoder, truncation, padding,
++/// version) are left to `check_glm52_config` (serde ignores them here).
++#[derive(Deserialize)]
+ pub struct TokenizerJson {
+@@ -8,13 +9,3 @@
+     pub added_tokens: Vec<AddedTokenConfig>,
+-    pub normalizer: Option<NormalizerConfig>,
+-    pub pre_tokenizer: Option<PreTokenizerConfig>,
+     pub model: ModelConfig,
+-    pub post_processor: Option<PostProcessorConfig>,
+-    pub decoder: Option<DecoderConfig>,
+-    #[serde(default)]
+-    pub truncation: Option<TruncationConfig>,
+-    #[serde(default)]
+-    pub padding: Option<PaddingConfig>,
+-    #[serde(flatten)]
+-    pub extra: HashMap<String, Value>,
+ }
+
+--- 22979b9 src/json_structs.rs:382-414
++++ src/core/src/json_structs.rs:44-50
+@@ -1,4 +1,3 @@
+ /// Tokenization model from `tokenizer.json`.
+-#[derive(Clone, Debug, Deserialize, EnumDiscriminants)]
+-#[strum_discriminants(name(ModelKind), derive(strum::Display, Hash, Ord, PartialOrd))]
++#[derive(Deserialize)]
+ #[serde(tag = "type")]
+@@ -6,28 +5,3 @@
+     #[serde(rename = "BPE")]
+-    #[strum_discriminants(strum(to_string = "BPE"))]
+     Bpe(Box<models::bpe::Bpe>),
+-    WordPiece {
+-        #[serde(default)]
+-        vocab: HashMap<String, u32>,
+-        #[serde(default)]
+-        unk_token: String,
+-        #[serde(default)]
+-        continuing_subword_prefix: String,
+-        max_input_chars_per_word: Option<u64>,
+-    },
+-    WordLevel {
+-        #[serde(default)]
+-        vocab: HashMap<String, u32>,
+-        #[serde(default)]
+-        unk_token: String,
+-    },
+-    Unigram {
+-        #[serde(default)]
+-        vocab: Vec<(String, f64)>,
+-        unk_id: Option<u32>,
+-        #[serde(default)]
+-        byte_fallback: bool,
+-    },
+-    #[serde(untagged)]
+-    Other(Value),
+ }
+
+--- 22979b9 src/lib.rs:379-412
++++ src/core/src/lib.rs:22-34
+@@ -3,23 +3,4 @@
+ pub enum Error {
+-    #[cfg(feature = "hf-hub")]
+-    #[error("failed to download tokenizer files: {0}")]
+-    Hub(#[from] hf_hub_support::ApiError),
+-
+-    #[error("failed to read tokenizer files: {0}")]
+-    Io(#[from] std::io::Error),
+-
+     #[error("failed to parse tokenizer files: {0}")]
+     Json(#[from] serde_json::Error),
+-
+-    #[error("normalizer error: {0}")]
+-    Normalizer(#[from] normalizers::Error),
+-
+-    #[error("pre-tokenizer error: {0}")]
+-    PreTokenizer(#[from] pre_tokenizers::Error),
+-
+-    #[error("post-processor error: {0}")]
+-    PostProcessor(#[from] post_processors::Error),
+-
+-    #[error("decoder error: {0}")]
+-    Decoder(#[from] decoders::Error),
+ 
+@@ -28,7 +9,5 @@
+ 
+-    #[error("invalid tiktoken model: {0}")]
+-    Tiktoken(String),
+-
+-    #[error("invalid model identifier: {0}")]
+-    InvalidIdentifier(String),
++    /// t46: `tokenizer.json` does not have GLM-5.2's configuration.
++    #[error("this program contains only the code paths GLM-5.2's tokenizer.json uses: {0}")]
++    NotGlm52(String),
+ }
+
+--- 22979b9 src/lib.rs:720-756
++++ src/core/src/lib.rs:57-64
+@@ -2,36 +2,7 @@
+ pub struct Tokenizer {
+-    added_tokens: Option<AddedTokens>,
+-    /// HF's two-stage added-token matching, present when there is a normalizer
+-    /// and some added token is `normalized` (see [`NormSplit`]); otherwise one
+-    /// raw-text pass over [`Self::added_tokens`] is exact.
+-    norm_split: Option<NormSplit>,
+-    normalizer: Option<Normalizer>,
+-    pre_tokenizer: Option<PreTokenizer>,
++    added_tokens: AddedTokens,
+     model: Model,
+-    post_processor: Option<PostProcessor>,
+-    decoder: Option<Decoder>,
+-    /// When the pre-tokenizer is `Sequence([Split, ByteLevel(bulk)])`,
+-    /// we store a Split-only pre-tokenizer and fuse ByteLevel into BPE.
+-    split_only: Option<PreTokenizer>,
+-    /// The scanner family for the fused scan+BPE fast path, if the pre-tokenizer
+-    /// is recognized. Covers both the single-`Split` tiktoken families (via
+-    /// [`Split::scan_kind`]) and DeepSeek's multi-`Split` sequence (where
+-    /// [`Self::split_only`] is `None`, so a non-scanner encode falls through to
+-    /// the general pre-tokenizer path).
+-    scan_kind: Option<crate::pre_tokenizers::scan::ScanKind>,
+-    /// Optional whole-input encoding cache; `None` (off) unless enabled.
+-    input_cache: Option<Mutex<InputCache>>,
+-    /// Optional cache of text-segment encodings; `None` (off) unless enabled.
+-    /// May be shared with copies (see [`Self::share_segment_cache_from`]).
+-    segment_cache: Option<Arc<segment_cache::SegmentCache>>,
+-    /// Whether to run vocab-aware (unbridgeable-bigram) splitting on encode.
+-    /// True for metaspace models (e.g. Gemma) whose pre-tokenizer is a no-op
+-    /// after normalization; false for ByteLevel models, whose regex `Split`
+-    /// already produces word-level chunks. The pass is output-preserving, so
+-    /// this flag only affects performance, never correctness.
+-    needs_vocab_splitting: bool,
+-    /// `truncation` from `tokenizer.json`, applied by the `encode*` methods.
+-    truncation: Option<json_structs::TruncationConfig>,
+-    /// `padding` from `tokenizer.json`, applied by the `encode*` methods.
+-    padding: Option<json_structs::PaddingConfig>,
++    /// The scanner family for the fused scan+BPE fast path (t46: GLM-5.2's
++    /// `Split` is the cl100k pattern, checked at construction).
++    scan_kind: crate::pre_tokenizers::scan::ScanKind,
+ }
+
+--- 22979b9 src/lib.rs:830-893
++++ src/core/src/lib.rs:67-84
+@@ -1,47 +1,12 @@
+-    fn build_with_options(
+-        mut json: TokenizerJson,
+-        tokenizer_config: Option<TokenizerConfig>,
+-        options: TokenizerOptions,
+-    ) -> Result<Self, Error> {
+-        // Merge added tokens declared only in `tokenizer_config.json`
+-        // (`added_tokens_decoder`) — e.g. Qwen2-VL's `<|image_pad|>`, which is
+-        // absent from `tokenizer.json`'s `added_tokens` array.
+-        if let Some(tokenizer_config) = tokenizer_config {
+-            Self::merge_added_tokens(
+-                &mut json.added_tokens,
+-                tokenizer_config
+-                    .added_token_configs()
+-                    .map_err(Error::Model)?,
+-            )?;
+-        }
++    fn build_with_options(json: TokenizerJson, options: TokenizerOptions) -> Result<Self, Error> {
+         let added_tokens = AddedTokens::from_configs(&json.added_tokens).map_err(Error::Model)?;
+-        let normalizer = json.normalizer.map(Normalizer::from_config).transpose()?;
+-        let pre_tokenizer = json
+-            .pre_tokenizer
+-            .map(|config| PreTokenizer::from_config_with_limits(config, options.pcre2_limits))
+-            .transpose()?;
+         let model = Model::from_config(json.model).map_err(Error::Model)?;
+-        let post_processor = json
+-            .post_processor
+-            .map(PostProcessor::from_config)
+-            .transpose()?;
+-        let decoder = json.decoder.map(Decoder::from_config).transpose()?;
+-        let norm_split = NormSplit::build(added_tokens.as_ref(), normalizer.as_ref())?;
+-
+-        // Detect Sequence([Split, ByteLevel(bulk)]) for fused byte-level+BPE.
+-        // The fused and scanner paths build a word's symbols from raw bytes and
+-        // cache whole pretokens: no word affixes, no dropout.
+-        let (split_only, scan_kind) = if model.supports_fused_byte_level() {
+-            let split_only = Self::detect_fused_byte_level(&pre_tokenizer);
+-            let scan_kind = Self::detect_scan_kind(&pre_tokenizer, &split_only);
+-            (split_only, scan_kind)
+-        } else {
+-            (None, None)
++        // t46: the scanner family follows from the pre-tokenizer, which
++        // `check_glm52_config` has checked is GLM-5.2's (the cl100k `Split` plus a
++        // bulk `ByteLevel`); `options` only configured the regex `Split`, not copied.
++        let _ = options;
++        let scan_kind = crate::pre_tokenizers::scan::ScanKind::Cl100k;
++        let Some(added_tokens) = added_tokens else {
++            return Err(Error::NotGlm52("no added tokens".into()));
+         };
+-
+-        // ByteLevel pipelines already chunk at word boundaries via their regex
+-        // Split, so vocab-aware splitting adds cost without benefit. Only run it
+-        // when no ByteLevel step is present (metaspace models like Gemma).
+-        let needs_vocab_splitting = !Self::pre_tokenizer_contains_byte_level(&pre_tokenizer);
+-        let segment_cache = segment_cache::from_env().filter(|_| !model.has_dropout());
+ 
+@@ -49,15 +14,4 @@
+             added_tokens,
+-            norm_split,
+-            normalizer,
+-            pre_tokenizer,
+             model,
+-            post_processor,
+-            decoder,
+-            split_only,
+             scan_kind,
+-            input_cache: input_cache_from_env(),
+-            segment_cache,
+-            needs_vocab_splitting,
+-            truncation: json.truncation,
+-            padding: json.padding,
+         })
+
+--- 22979b9 src/lib.rs:970-974
++++ src/core/src/lib.rs:86-91
+@@ -2,4 +2,5 @@
+     pub fn from_json_with_options(json: Value, options: TokenizerOptions) -> Result<Self, Error> {
++        check_glm52_config(&json)?;
+         let json: TokenizerJson = serde_json::from_value(json)?;
+-        Self::build_with_options(json, None, options)
++        Self::build_with_options(json, options)
+     }
+
+--- 22979b9 src/lib.rs:2057-2082
++++ src/core/src/lib.rs:93-118
+@@ -19,7 +19,7 @@
+         let model_size = self.model.vocab_size();
+-        let added_size = self.added_tokens.as_ref().map_or(0, |at| {
+-            at.contents()
+-                .filter(|content| self.model.token_to_id(content).is_none())
+-                .count()
+-        });
++        let added_size = self
++            .added_tokens
++            .contents()
++            .filter(|content| self.model.token_to_id(content).is_none())
++            .count();
+         model_size + added_size
+
+--- 22979b9 src/lib.rs:1610-1647
++++ src/core/src/lib.rs:120-134
+@@ -1,7 +1,4 @@
+-    /// The added-token segments of `input` when normalization is the identity on
+-    /// it — no normalizer, or one that provably changes nothing (e.g. NFC over
+-    /// ASCII or already-composed text), which then holds for every substring too —
+-    /// so the scanner can run on the caller's text in place. `None`: the text must
+-    /// go through normalization first; `Some(None)`: the whole input is one text
+-    /// segment (nothing allocated).
++    /// The added-token segments of `input` (t46: GLM-5.2 has no normalizer, so
++    /// the scanner runs on the caller's text in place). `None`: the whole input is
++    /// one text segment (nothing allocated).
+     fn identity_segments<'a>(
+@@ -10,10 +7,5 @@
+         policy: AddedTokenPolicy,
+-    ) -> Option<Option<Vec<Segment<'a>>>> {
+-        if let Some(n) = &self.normalizer
+-            && !n.is_identity_on(input)
+-        {
+-            return None;
+-        }
++    ) -> Option<Vec<Segment<'a>>> {
+         let skip_special = match policy {
+-            AddedTokenPolicy::None => return Some(None),
++            AddedTokenPolicy::None => return None,
+             AddedTokenPolicy::All => false,
+@@ -21,18 +13,3 @@
+         };
+-        // Normalization is the identity here, so HF's second stage sees the raw
+-        // text pieces themselves.
+-        if let Some(ns) = &self.norm_split {
+-            let mut out = Vec::new();
+-            for seg in ns.split_raw(input, skip_special) {
+-                match seg {
+-                    Segment::Text(t) if !t.is_empty() => out.extend(ns.split_norm(t, skip_special)),
+-                    other => out.push(other),
+-                }
+-            }
+-            return Some(Some(out));
+-        }
+-        Some(match &self.added_tokens {
+-            None => None,
+-            Some(at) => at.split_with_opt(input, skip_special),
+-        })
++        self.added_tokens.split_with_opt(input, skip_special)
+     }
+
+--- 22979b9 src/lib.rs:1693-1709
++++ src/core/src/lib.rs:148-156
+@@ -4,13 +4,5 @@
+         &self,
+-        mut ids: Vec<u32>,
++        ids: Vec<u32>,
+         add_special_tokens: bool,
+     ) -> Result<E, Error> {
+-        if let Some(t) = &self.truncation {
+-            let n_added = if add_special_tokens {
+-                self.num_special_tokens_to_add()
+-            } else {
+-                0
+-            };
+-            t.truncate(&mut ids, n_added).map_err(Error::Model)?;
+-        }
+         Ok(self.post_process(E::from_ids(ids), add_special_tokens))
+
+--- 22979b9 src/lib.rs:1962-1969
++++ src/core/src/lib.rs:158-163
+@@ -3,6 +3,4 @@
+     pub fn post_process<E: Encoding>(&self, encoded: E, add_special_tokens: bool) -> E {
+-        match &self.post_processor {
+-            Some(pp) => pp.post_process_single(encoded, add_special_tokens),
+-            None => encoded,
+-        }
++        let _ = add_special_tokens;
++        encoded
+     }
+
+--- 22979b9 src/lib.rs:1722-1779
++++ src/core/src/lib.rs:165-196
+@@ -11,48 +11,22 @@
+         // ids are spliced between — no normalized copy, one added-token pass.
+-        if let Some(kind) = self.scan_kind
+-            && input.len() <= u32::MAX as usize
+-            && let Some(segs) = self.identity_segments(input, policy)
+-        {
+-            let Some(segs) = segs else {
+-                return self.encode_scanned(kind, input);
+-            };
+-            if let [Segment::Text(_)] = segs.as_slice() {
+-                return self.encode_scanned(kind, input);
++        let kind = self.scan_kind;
++        let Some(segs) = self.identity_segments(input, policy) else {
++            return self.encode_scanned(kind, input);
++        };
++        if let [Segment::Text(_)] = segs.as_slice() {
++            return self.encode_scanned(kind, input);
++        }
++        let mut ids = Vec::with_capacity(ids_capacity(input.len()));
++        for seg in &segs {
++            match *seg {
++                Segment::Token(id) => ids.push(id),
++                Segment::Text("") => {}
++                // Chat-template text: many short segments between special
++                // tokens, each scanned straight into the output (t46: the
++                // segment cache is off).
++                Segment::Text(t) => self.scan_text_segment(kind, t, &mut ids)?,
+             }
+-            let mut ids = Vec::with_capacity(ids_capacity(input.len()));
+-            for seg in &segs {
+-                match *seg {
+-                    Segment::Token(id) => ids.push(id),
+-                    Segment::Text("") => {}
+-                    // Chat-template text: many short segments between special
+-                    // tokens, each scanned straight into the output, or taken
+-                    // from the segment cache (normalization is the identity
+-                    // here, so the text is its own normalized form, the key).
+-                    Segment::Text(t) => match &self.segment_cache {
+-                        Some(cache) => {
+-                            cache.encode(t, &mut ids, |ids| self.scan_text_segment(kind, t, ids))?
+-                        }
+-                        None => self.scan_text_segment(kind, t, &mut ids)?,
+-                    },
+-                }
+-            }
+-            return Ok(ids);
+         }
++        Ok(ids)
+ 
+-        // 1. Normalize the input, optionally recognizing added vocabulary.
+-        let pts = match policy {
+-            AddedTokenPolicy::All => self.build_pre_tokenized_with(input, false),
+-            AddedTokenPolicy::SkipSpecial => self.build_pre_tokenized_with(input, true),
+-            AddedTokenPolicy::None => self.build_pre_tokenized_ordinary(input),
+-        };
+-
+-        // Segment cache: when added tokens split the input into segments, take
+-        // each segment's ids from the cache and tokenize only the others.
+-        if let Some(cache) = &self.segment_cache
+-            && pts.splits().len() > 1
+-        {
+-            return self.tokenize_splits_cached(&pts, cache);
+-        }
+-
+-        self.tokenize_pre_tokenized(pts)
+     }
+
+--- 22979b9 src/lib.rs:1555-1608
++++ src/core/src/lib.rs:198-215
+@@ -16,38 +16,2 @@
+ 
+-        // Prefix cache: reuse the leading ids shared with a cached input
+-        // and tokenize only the tail, or reuse an exact repeat wholesale.
+-        if let Some(cache) = &self.input_cache {
+-            let plan = cache.lock().unwrap().reuse_plan(buffer.as_bytes());
+-            if let Some(r) = plan {
+-                let mut ids = Vec::with_capacity(r.tokens + (buffer.len() - r.tail_start) / 3 + 1);
+-                ids.extend_from_slice(&r.core_ids[..r.tokens]);
+-                if r.tail_start < buffer.len() {
+-                    let tail = crate::pre_tokenized::tokenize_scanned(
+-                        &buffer[r.tail_start..],
+-                        kind,
+-                        scan_seg,
+-                    )
+-                    .map_err(Error::Model)?;
+-                    ids.extend_from_slice(&tail);
+-                }
+-                return Ok(ids);
+-            }
+-            // Miss: full encode recording reuse boundaries, then cache it.
+-            let scan_seg_rec = |seg: &str| {
+-                let mut ids = Vec::with_capacity(seg.len() / 3 + 1);
+-                let mut b = Vec::new();
+-                self.model
+-                    .tokenize_scanned_segment_rec(kind, seg, &mut ids, &mut b)?;
+-                Ok((ids, b))
+-            };
+-            let (ids, bounds) =
+-                crate::pre_tokenized::tokenize_scanned_with_bounds(buffer, kind, scan_seg_rec)
+-                    .map_err(Error::Model)?;
+-            cache
+-                .lock()
+-                .unwrap()
+-                .insert(buffer.as_bytes(), &ids, bounds);
+-            return Ok(ids);
+-        }
+-
+         crate::pre_tokenized::tokenize_scanned(buffer, kind, scan_seg).map_err(Error::Model)
+
+--- 22979b9 src/lib.rs:1781-1804
++++ src/core/src/lib.rs:217-228
+@@ -1,3 +1,3 @@
+-    /// Scan one text segment of a scanner-family input into `ids`: straight in
+-    /// when it runs as one chunk, else chunked across the pool.
++    /// Scan one text segment of a scanner-family input into `ids` (t46: with the
++    /// pool off it always runs as one chunk).
+     fn scan_text_segment(
+@@ -8,17 +8,5 @@
+     ) -> Result<(), Error> {
+-        if crate::pre_tokenized::scans_whole(text.len()) {
+-            return self
+-                .model
+-                .tokenize_scanned_segment(kind, text, ids)
+-                .map_err(Error::Model);
+-        }
+-        let scan_seg = |seg: &str| {
+-            let mut ids = Vec::with_capacity(seg.len() / 3 + 1);
+-            self.model.tokenize_scanned_segment(kind, seg, &mut ids)?;
+-            Ok(ids)
+-        };
+-        let part =
+-            crate::pre_tokenized::tokenize_scanned(text, kind, scan_seg).map_err(Error::Model)?;
+-        ids.extend_from_slice(&part);
+-        Ok(())
++        self.model
++            .tokenize_scanned_segment(kind, text, ids)
++            .map_err(Error::Model)
+     }
+
+--- 22979b9 src/models.rs:8-12
++++ src/core/src/models.rs:8-11
+@@ -1,3 +1,2 @@
+ /// A constructed tokenization model ready for encoding.
+-#[derive(Debug)]
+ pub enum Model {
+
+--- 22979b9 src/models.rs:15-37
++++ src/core/src/models.rs:14-22
+@@ -7,16 +7,2 @@
+             ModelConfig::Bpe(bpe) => Ok(Self::Bpe(*bpe)),
+-            // Legacy files (GPT-2's among them) omit the model `type`; HuggingFace
+-            // `tokenizers` then infers it from the fields, BPE first.
+-            ModelConfig::Other(v)
+-                if v.get("type").is_none()
+-                    && v.get("vocab").is_some()
+-                    && v.get("merges").is_some() =>
+-            {
+-                let bpe: Bpe = serde_json::from_value(v).map_err(|e| format!("BPE model: {e}"))?;
+-                Ok(Self::Bpe(bpe))
+-            }
+-            other => {
+-                let kind = ModelKind::from(&other);
+-                Err(format!("unsupported model type: {kind}"))
+-            }
+         }
+
+--- 22979b9 src/post_processors.rs:36-51
++++ src/core/src/post_processors.rs:1-7
+@@ -6,11 +6,2 @@
+     fn from_ids(ids: Vec<u32>) -> Self;
+-    /// The token ids.
+-    fn ids(&self) -> &[u32];
+-    /// An empty encoding with room for `n` tokens.
+-    fn with_capacity(n: usize) -> Self;
+-    /// Append `seq`, the sequence a template piece stands for, as type
+-    /// `type_id`.
+-    fn extend_sequence(&mut self, seq: &Self, type_id: u32);
+-    /// Append the special tokens `ids` a template inserts, as type `type_id`.
+-    fn extend_special(&mut self, ids: &[u32], type_id: u32);
+ }
+
+--- 22979b9 src/pre_tokenized.rs:259-290
++++ src/core/src/pre_tokenized.rs:1-16
+@@ -1,4 +1,3 @@
+-/// Fused scan+BPE driver for the scanner fast path: split the buffer at newline
+-/// boundaries and run `per_chunk` (scan a segment into pretokens *and* BPE them)
+-/// on each segment in parallel, concatenating results in order.
++/// Fused scan+BPE driver for the scanner fast path (t46: with the pool off,
++/// `scans_whole` is always true, so the buffer always runs as one chunk).
+ ///
+@@ -9,3 +8,3 @@
+     buffer: &str,
+-    kind: crate::pre_tokenizers::scan::ScanKind,
++    _kind: crate::pre_tokenizers::scan::ScanKind,
+     per_chunk: F,
+@@ -15,18 +14,3 @@
+ {
+-    if scans_whole(buffer.len()) {
+-        return per_chunk(buffer);
+-    }
+-    let bytes = buffer.as_bytes();
+-    let threads = crate::fanout::threads();
+-
+-    let n_chunks = chunk_count(bytes.len(), threads);
+-    let segments = crate::pre_tokenizers::scan::newline_chunk_bounds(buffer, n_chunks, kind);
+-    if segments.len() <= 1 {
+-        return per_chunk(buffer);
+-    }
+-
+-    concat_parts(crate::fanout::map(segments.len(), |i| {
+-        let (s, e) = segments[i];
+-        per_chunk(&buffer[s..e])
+-    }))
++    per_chunk(buffer)
+ }
+
+--- 22979b9 src/models/bpe.rs:1021-1040
++++ src/core/src/models/bpe.rs:715-732
+@@ -2,4 +2,2 @@
+     fn grow_or_clear(&mut self) {
+-        #[cfg(feature = "diag")]
+-        let _g = GrowTimer(std::time::Instant::now());
+         if self.cap >= (1usize << PRETOKEN_CACHE_MAX_BITS) {
+
+--- 22979b9 src/models/bpe.rs:1245-1262
++++ src/core/src/models/bpe.rs:755-763
+@@ -7,12 +7,3 @@
+     merges: Vec<Value>,
+-    dropout: Option<f32>,
+-    unk_token: Option<String>,
+     continuing_subword_prefix: Option<String>,
+-    end_of_word_suffix: Option<String>,
+-    #[serde(default)]
+-    fuse_unk: bool,
+-    #[serde(default)]
+-    byte_fallback: bool,
+-    #[serde(default)]
+-    ignore_merges: bool,
+ }
+
+--- 22979b9 src/models/bpe.rs:1323-1331
++++ src/core/src/models/bpe.rs:824-828
+@@ -4,6 +4,2 @@
+     heap_buf: Vec<Reverse<MergeEntry>>,
+-    /// Merges dropped by BPE dropout, re-queued after the next applied merge.
+-    skipped: Vec<Reverse<MergeEntry>>,
+-    /// Draws for BPE dropout, randomly seeded per thread.
+-    rng: fastrand::Rng,
+ }
+
+--- 22979b9 src/models/bpe.rs:1334-1342
++++ src/core/src/models/bpe.rs:831-837
+@@ -5,4 +5,2 @@
+             heap_buf: Vec::new(),
+-            skipped: Vec::new(),
+-            rng: fastrand::Rng::new(),
+         }
+
+--- 22979b9 src/models/bpe.rs:2141-2144
++++ src/core/src/models/bpe.rs:1636-1639
+@@ -3,2 +3,2 @@
+ /// each token (see [`rank_codes_valid`]).
+-type CompactGrid = (Vec<u32>, Box<[u32]>, HugeTable<u64>, Option<Vec<u32>>);
++type CompactGrid = (Vec<u32>, Box<[u32]>, Option<Vec<u32>>);
+
+--- 22979b9 src/models/bpe.rs:2146-2223
++++ src/core/src/models/bpe.rs:1641-1708
+@@ -11,3 +11,2 @@
+     vocab_size: usize,
+-    min_rank: &[u32],
+ ) -> CompactGrid {
+@@ -67,12 +66,3 @@
+     let code = rank_codes_valid(merge_map, &compact);
+-    let dim = MERGE_GRID_DIM as usize;
+-    let mut grid = HugeTable::new(dim * dim, u64::MAX);
+-    for (&(a, b), &(rank, product)) in merge_map.iter() {
+-        let (ca, cb) = (compact[a as usize], compact[b as usize]);
+-        if ca < MERGE_GRID_DIM && cb < MERGE_GRID_DIM {
+-            grid[ca as usize * dim + cb as usize] =
+-                pack_merge_value(min_rank, &compact, code.as_deref(), rank, product);
+-        }
+-    }
+-    (compact, unmap.into_boxed_slice(), grid, code)
++    (compact, unmap.into_boxed_slice(), code)
+ }
+
+--- 22979b9 src/models/bpe.rs:2225-2307
++++ src/core/src/models/bpe.rs:1710-1754
+@@ -5,10 +5,2 @@
+     id: usize,
+-    daac: DoubleArrayAhoCorasick<TokenId>,
+-    merge_map: MergeMap,
+-    unmerge_map: Vec<(TokenId, TokenId)>,
+-    next_prefix_map: Vec<TokenId>,
+-    token_lens: Vec<u16>,
+-    shared_cache: SharedCache,
+-    /// Cross-thread second level of the fused path's pretoken cache (lazy).
+-    shared_pt: OnceLock<SharedPretokenCache>,
+     /// The fused path's pretoken-cache seed (lazy; `None`: nothing to seed).
+@@ -18,7 +10,2 @@
+     byte_to_initial_token: [u32; 256],
+-    byte_fallback_token_ids: [u32; 256],
+-    /// Token id for each single ASCII-character string (`INVALID_TOKEN` when
+-    /// absent). Fast path for the char-based merge engine, avoiding a HashMap
+-    /// probe per character.
+-    single_char_token: [u32; 128],
+     /// Byte pair → packed `rank << 32 | product` (compact ids), or `u64::MAX`:
+@@ -30,4 +17,2 @@
+     unmap: Box<[u32]>,
+-    /// Whether any merge lacks the `SAFE` bit (else every sweep batches).
+-    any_unsafe: bool,
+     /// Proven single-token words (see [`FoldTable`]).
+@@ -46,8 +31,2 @@
+     compact_id: Vec<u32>,
+-    /// Dense `MERGE_GRID_DIM × MERGE_GRID_DIM` grid of packed merge values for
+-    /// pairs whose *both* compact ids are `< MERGE_GRID_DIM`. Cell holds
+-    /// `rank << 32 | merged_external_id`, or `u64::MAX` for "no merge". A lookup
+-    /// is one direct-indexed load — no hash, no binary search — which is what
+-    /// v1.0.0 `tokenizers` buys with its internal-id remap + 512×512 grid.
+-    merge_grid: HugeTable<u64>,
+     /// With valid [`rank_code`]s, a pair's whole packed value follows from its
+@@ -59,25 +38,8 @@
+     /// scatters them.
+-    code_grid: Option<HugeTable<u32>>,
++    code_grid: HugeTable<u32>,
+     /// With `code_grid`: the merges outside it, filtered ([`PairFilter`]).
+-    pair_filter: Option<PairFilter>,
++    pair_filter: PairFilter,
+     /// `Some(k)` when every compact id `c` is external id `c + k` (see
+     /// `build_compact_grid`): merge output then skips the `unmap` load.
+-    unmap_offset: Option<u32>,
+-    ignore_merges: bool,
+-    byte_fallback: bool,
+-    /// The model's `unk_token`, emitted (as its id, if it is in the vocab) for
+-    /// a character that is neither in the vocab nor covered by byte fallback.
+-    unk_token: Option<(String, Option<TokenId>)>,
+-    /// Emit one `unk_token` for a run of unknown characters instead of one each.
+-    fuse_unk: bool,
+-    /// Prepended to every character of a word but the first (e.g. `##`) when
+-    /// building its initial symbols.
+-    continuing_subword_prefix: Option<String>,
+-    /// Appended to the last character of a word (e.g. CLIP's `</w>`) when
+-    /// building its initial symbols.
+-    end_of_word_suffix: Option<String>,
+-    /// BPE dropout: each merge is skipped with this probability (HF's
+-    /// `dropout`, used for training-time regularization). Never `Some(0.0)`.
+-    dropout: Option<f32>,
+-    bigram_bridge_table: BigramBridgeTable,
++    unmap_offset: u32,
+ }
+
+--- 22979b9 src/models/bpe.rs:2312-2337
++++ src/core/src/models/bpe.rs:1759-1767
+@@ -6,20 +6,3 @@
+         let merge_map = parse_merges(&raw.vocab, &raw.merges, prefix_len)?;
+-        if let Some(p) = raw.dropout
+-            && !(0.0..=1.0).contains(&p)
+-        {
+-            return Err(format!("dropout must be between 0 and 1, got {p}"));
+-        }
+-        let mut bpe = Self::new_inner(&raw.vocab, merge_map, raw.ignore_merges)?;
+-        bpe.byte_fallback = raw.byte_fallback;
+-        bpe.unk_token = raw.unk_token.map(|t| {
+-            let id = raw.vocab.get(&t).copied();
+-            (t, id)
+-        });
+-        bpe.fuse_unk = raw.fuse_unk;
+-        // An empty affix changes nothing (Qwen's tokenizer.json sets both to
+-        // ""), so treat it as absent to keep the affix-free fast paths.
+-        bpe.continuing_subword_prefix = raw.continuing_subword_prefix.filter(|s| !s.is_empty());
+-        bpe.end_of_word_suffix = raw.end_of_word_suffix.filter(|s| !s.is_empty());
+-        // Dropout 0 never skips a merge: treat it as off, keeping the fast paths.
+-        bpe.dropout = raw.dropout.filter(|&p| p > 0.0);
++        let bpe = Self::new_inner(&raw.vocab, merge_map)?;
+         Ok(bpe)
+
+--- 22979b9 src/models/bpe.rs:2486-2745
++++ src/core/src/models/bpe.rs:1818-1996
+@@ -2,3 +2,3 @@
+     /// contents depend on it — see [`Self::build_fold`]) is built once.
+-    fn new_inner(vocab: &Vocab, merge_map: ParsedMergeMap, ignore_merges: bool) -> Result<Self> {
++    fn new_inner(vocab: &Vocab, merge_map: ParsedMergeMap) -> Result<Self> {
+         if vocab.is_empty() {
+@@ -19,51 +19,2 @@
+ 
+-        let max_token = vocab_r.keys().max().copied().unwrap();
+-
+-        let mut unmerge_map = (0..=max_token).map(|t| (t, t)).collect::<Vec<_>>();
+-        let mut is_orphan = vec![false; (max_token + 1) as usize];
+-        for (&tid, text) in &vocab_r {
+-            if text.chars().count() < 2 {
+-                continue;
+-            }
+-            match encoding_decomposition(text, vocab, &merge_map) {
+-                Decomposition::Pair(left, right) => {
+-                    unmerge_map[tid as usize] = (left, right);
+-                }
+-                Decomposition::Stuck => {
+-                    is_orphan[tid as usize] = true;
+-                }
+-                Decomposition::CharsNotInVocab => {}
+-            }
+-        }
+-
+-        let daac = DoubleArrayAhoCorasickBuilder::new()
+-            .match_kind(daachorse::MatchKind::LeftmostLongest)
+-            .build_with_values(vocab_r.iter().filter_map(|(&token, pattern)| {
+-                (!is_orphan[token as usize]).then_some((pattern, token))
+-            }))
+-            .map_err(|e| format!("error building DAAC: {e}"))?;
+-
+-        let token_lens: Vec<u16> = (0..=max_token)
+-            .map(|t| {
+-                u16::try_from(vocab_r[&t].len())
+-                    .map_err(|_| format!("token {t} length {} exceeds u16::MAX", vocab_r[&t].len()))
+-            })
+-            .collect::<std::result::Result<Vec<_>, _>>()?;
+-
+-        let next_prefix_map: Vec<TokenId> = (0..=max_token)
+-            .map(|token| {
+-                let token_str = &vocab_r[&token];
+-                let Some((last_char_start, _)) = token_str.char_indices().next_back() else {
+-                    return INVALID_TOKEN;
+-                };
+-                if last_char_start == 0 {
+-                    return INVALID_TOKEN;
+-                }
+-                daac.leftmost_find_iter(&token_str[..last_char_start])
+-                    .next()
+-                    .map_or(INVALID_TOKEN, |m| m.value())
+-            })
+-            .collect();
+-
+-        let flat_merge_map = MergeMap::from_parsed(&merge_map);
+ 
+@@ -76,19 +27,2 @@
+                 byte_to_initial_token[byte_val as usize] = id;
+-            }
+-        }
+-
+-        let mut byte_fallback_token_ids = [INVALID_TOKEN; 256];
+-        for byte_val in 0u16..256 {
+-            let token = format!("<0x{byte_val:02X}>");
+-            if let Some(&id) = vocab.get(token.as_str()) {
+-                byte_fallback_token_ids[byte_val as usize] = id;
+-            }
+-        }
+-
+-        let mut single_char_token = [INVALID_TOKEN; 128];
+-        for (byte, slot) in single_char_token.iter_mut().enumerate() {
+-            let ch = byte as u8 as char;
+-            let mut buf = [0u8; 1];
+-            if let Some(&id) = vocab.get(ch.encode_utf8(&mut buf) as &str) {
+-                *slot = id;
+             }
+@@ -108,7 +42,4 @@
+         let min_rank = min_rank_involving(&merge_map, vocab_size);
+-        let any_unsafe = merge_map.values().any(|&(rank, product)| {
+-            rank >= min_rank.get(product as usize).copied().unwrap_or(u32::MAX)
+-        });
+-        let (compact_id, unmap, merge_grid, code) =
+-            build_compact_grid(&merge_map, &byte_to_initial_token, vocab_size, &min_rank);
++        let (compact_id, unmap, code) =
++            build_compact_grid(&merge_map, &byte_to_initial_token, vocab_size);
+         let merge_adj =
+@@ -167,3 +98,10 @@
+ 
+-        let bigram_bridge_table = build_bigram_bridge_table(&id_to_token);
++        // t46: the merge engine this copy keeps needs rank codes, a code grid and
++        // compact ids that are the external ids less a constant (GLM-5.2's merges).
++        let (Some(code_grid), Some(pair_filter), Some(unmap_offset)) = (code_grid, pair_filter, unmap_offset)
++        else {
++            return Err("this program contains only the BPE merge engine GLM-5.2's merges use \
++                        (rank codes, a code grid, compact ids offset by a constant)"
++                .into());
++        };
+ 
+@@ -171,9 +109,2 @@
+             id: BPE_ID_COUNTER.fetch_add(1, Ordering::Relaxed),
+-            daac,
+-            merge_map: flat_merge_map,
+-            unmerge_map,
+-            next_prefix_map,
+-            token_lens,
+-            shared_cache: SharedCache::new(),
+-            shared_pt: OnceLock::new(),
+             pt_seed: OnceLock::new(),
+@@ -186,4 +117,2 @@
+             byte_to_initial_token,
+-            byte_fallback_token_ids,
+-            single_char_token,
+             pair_initial,
+@@ -191,3 +120,2 @@
+             unmap,
+-            any_unsafe,
+             fold: FoldTable::empty(),
+@@ -197,3 +125,2 @@
+             compact_id,
+-            merge_grid,
+             code_grid,
+@@ -201,12 +128,4 @@
+             unmap_offset,
+-            ignore_merges,
+-            byte_fallback: false,
+-            unk_token: None,
+-            fuse_unk: false,
+-            continuing_subword_prefix: None,
+-            end_of_word_suffix: None,
+-            dropout: None,
+-            bigram_bridge_table,
+         };
+-        if ignore_merges {
++        {
+             bpe.fold = bpe.build_fold();
+@@ -215,3 +134,3 @@
+         bpe.atoms = bpe.build_char_atoms(&merge_map);
+-        if !bpe.atoms.bmp.is_empty() {
++        {
+             let mut inv = [u16::MAX; 324];
+
+--- 22979b9 src/models/bpe.rs:3010-3027
++++ src/core/src/models/bpe.rs:2261-2276
+@@ -6,5 +6,3 @@
+     fn miss_value_into(&self, text: &str, key: u128, hash: u64, out: &mut Vec<u32>) -> Result<()> {
+-        if self.ignore_merges
+-            && let Some(id) = self.fold.get(key, hash)
+-        {
++        if let Some(id) = self.fold.get(key, hash) {
+             out.push(id);
+
+--- 22979b9 src/models/bpe.rs:3072-3103
++++ src/core/src/models/bpe.rs:2321-2347
+@@ -22,10 +22,5 @@
+         lines(&self.merge_adj.buckets, &mut acc);
+-        match &self.code_grid {
+-            Some(g) => lines(g, &mut acc),
+-            None => lines(&self.merge_grid, &mut acc),
+-        }
++        lines(&self.code_grid, &mut acc);
+         lines(&self.pair_initial, &mut acc);
+-        if let Some(f) = &self.pair_filter {
+-            lines(&f.bits, &mut acc);
+-        }
++        lines(&self.pair_filter.bits, &mut acc);
+         std::hint::black_box(acc);
+
+--- 22979b9 src/models/bpe.rs:3105-3117
++++ src/core/src/models/bpe.rs:2349-2358
+@@ -6,5 +6,2 @@
+     fn pt_seed(&self) -> Option<&PtSeed> {
+-        if crate::fanout::in_parallel_task() {
+-            return None;
+-        }
+         self.pt_seed
+
+--- 22979b9 src/models/bpe.rs:3488-3543
++++ src/core/src/models/bpe.rs:2458-2491
+@@ -21,36 +21,14 @@
+     fn lookup_c(&self, ca: u32, cb: u32) -> u64 {
+-        #[cfg(feature = "diag")]
+-        DIAG_T.with(|d| {
+-            let mut a = d.get();
+-            if ca < MERGE_GRID_DIM && cb < MERGE_GRID_DIM {
+-                a[7] += 1
++        let g = &self.code_grid;
++        if ca < CODE_GRID_DIM && cb < CODE_GRID_DIM {
++            // SAFETY: `ca, cb < CODE_GRID_DIM`, so the index is `< CODE_GRID_DIM²`.
++            let c =
++                unsafe { *g.get_unchecked(ca as usize * CODE_GRID_DIM as usize + cb as usize) };
++            return if c == u32::MAX {
++                u64::MAX
+             } else {
+-                a[7] += 1 << 32
+-            }
+-            d.set(a);
+-        });
+-        if let Some(g) = &self.code_grid {
+-            if ca < CODE_GRID_DIM && cb < CODE_GRID_DIM {
+-                // SAFETY: `ca, cb < CODE_GRID_DIM`, so the index is `< CODE_GRID_DIM²`.
+-                let c =
+-                    unsafe { *g.get_unchecked(ca as usize * CODE_GRID_DIM as usize + cb as usize) };
+-                return if c == u32::MAX {
+-                    u64::MAX
+-                } else {
+-                    ((c as u64) << 32) | (c >> RANK_SUB_BITS) as u64
+-                };
+-            }
+-        } else if ca < MERGE_GRID_DIM && cb < MERGE_GRID_DIM {
+-            // SAFETY: `ca, cb < MERGE_GRID_DIM`, so the index is `< MERGE_GRID_DIM²`.
+-            return unsafe {
+-                *self
+-                    .merge_grid
+-                    .get_unchecked(ca as usize * MERGE_GRID_DIM as usize + cb as usize)
++                ((c as u64) << 32) | (c >> RANK_SUB_BITS) as u64
+             };
+         }
+-        if self.merge_adj.buckets.is_empty() {
+-            self.merge_adj.get_packed_compact(ca, cb)
+-        } else {
+-            self.merge_adj.get_packed(ca, cb)
+-        }
++        self.merge_adj.get_packed_compact(ca, cb)
+     }
+
+--- 22979b9 src/models/bpe.rs:3912-3965
++++ src/core/src/models/bpe.rs:2740-2791
+@@ -22,6 +22,4 @@
+             out.push(unsafe { *self.unmap.get_unchecked(seg[0] as usize) });
+-        } else if let Some(g) = &self.code_grid
+-            && self.merge_adj.buckets.is_empty()
+-            && n <= 16
+-        {
++        } else if n <= 16 {
++            let g = &self.code_grid;
+             // Rank codes: the code engine (see `merge_small_codes`), on the small
+
+--- 22979b9 src/models/bpe.rs:3984-4052
++++ src/core/src/models/bpe.rs:2810-2871
+@@ -56,12 +56,5 @@
+         let mut i = 0usize;
+-        if let Some(k) = self.unmap_offset {
+-            while i < n {
+-                out.push(ids[i] + k);
+-                i = next[i] as usize;
+-            }
+-            return;
+-        }
++        let k = self.unmap_offset;
+         while i < n {
+-            // SAFETY: `ids` hold compact ids, all `< unmap.len()`.
+-            out.push(unsafe { *self.unmap.get_unchecked(ids[i] as usize) });
++            out.push(ids[i] + k);
+             i = next[i] as usize;
+
+--- 22979b9 src/models/bpe.rs:4094-4122
++++ src/core/src/models/bpe.rs:2913-2932
+@@ -14,14 +14,5 @@
+             out.push(self.byte_to_initial_token[bytes[0] as usize]);
+-        } else if let Some(g) = &self.code_grid
+-            && self.merge_adj.buckets.is_empty()
+-        {
++        } else {
++            let g = &self.code_grid;
+             self.merge_small_codes::<N>(g, &mut ids, n, bytes, out);
+-        } else {
+-            // SAFETY: the index is `< 256 * 256 == pair_initial.len()`.
+-            let init = |i: usize| unsafe {
+-                *self
+-                    .pair_initial
+-                    .get_unchecked(bytes[i] as usize * 256 + bytes[i + 1] as usize)
+-            };
+-            self.merge_small_raw::<N>(&mut ids, n, out, init);
+         }
+
+--- 22979b9 src/models/bpe.rs:4124-4140
++++ src/core/src/models/bpe.rs:2934-2948
+@@ -8,6 +8,4 @@
+         } else {
+-            if let Some(f) = &self.pair_filter
+-                && (ca | cb) >> PACKED_ID_BITS == 0
+-                && !f.may_merge(MergeAdjacency::packed_key(ca, cb))
+-            {
++            let f = &self.pair_filter;
++            if (ca | cb) >> PACKED_ID_BITS == 0 && !f.may_merge(MergeAdjacency::packed_key(ca, cb)) {
+                 return u32::MAX;
+
+--- 22979b9 src/models/bpe.rs:4142-4156
++++ src/core/src/models/bpe.rs:2950-2964
+@@ -9,5 +9,5 @@
+             } as *const u8);
+-        } else if self.pair_filter.as_ref().is_none_or(|f| {
+-            (ca | cb) >> PACKED_ID_BITS != 0 || f.may_merge(MergeAdjacency::packed_key(ca, cb))
+-        }) {
++        } else if (ca | cb) >> PACKED_ID_BITS != 0
++            || self.pair_filter.may_merge(MergeAdjacency::packed_key(ca, cb))
++        {
+             self.merge_adj.prefetch(ca, cb);
+
+--- 22979b9 src/models/bpe.rs:4158-4240
++++ src/core/src/models/bpe.rs:2966-3041
+@@ -70,12 +70,5 @@
+         let mut i = 0usize;
+-        if let Some(k) = self.unmap_offset {
+-            while i < n {
+-                out.push(ids[i] + k);
+-                i = next[i] as usize;
+-            }
+-            return;
+-        }
++        let k = self.unmap_offset;
+         while i < n {
+-            // SAFETY: `ids` hold compact ids, all `< unmap.len()`.
+-            out.push(unsafe { *self.unmap.get_unchecked(ids[i] as usize) });
++            out.push(ids[i] + k);
+             i = next[i] as usize;
+
+--- 22979b9 src/models/bpe.rs:4535-4600
++++ src/core/src/models/bpe.rs:3156-3186
+@@ -15,15 +15,6 @@
+     ) -> Result<()> {
+-        #[cfg(feature = "diag")]
+-        DIAG.with(|d| {
+-            let mut a = d.get();
+-            a[4] += 1;
+-            d.set(a);
+-        });
+         let start = out.len();
+-        #[cfg(feature = "diag")]
+-        let t0 = std::time::Instant::now();
+         // Keep in step with `miss_value_into` (the cache seed's values). A seeded
+         // cache already holds every fold entry, so its misses skip the probe.
+-        if self.ignore_merges
+-            && !cache.seeded
++        if !cache.seeded
+             && let Some(id) = self.fold.get(key, hash)
+@@ -31,11 +22,2 @@
+             out.push(id);
+-        } else if crate::fanout::in_parallel_task() {
+-            // Only within a multi-threaded job does another thread's merge help;
+-            // for a lone encode the shared table merely duplicates this thread's
+-            // cache, and probing it costs a likely-DRAM load per miss.
+-            let shared = self.shared_pt.get_or_init(SharedPretokenCache::new);
+-            if !shared.get(key, hash, out) {
+-                self.merge_all_raw_into(text, out)?;
+-                shared.insert(key, hash, &out[start..]);
+-            }
+         } else {
+@@ -46,20 +28,3 @@
+         }
+-        #[cfg(feature = "diag")]
+-        let t1 = std::time::Instant::now();
+         cache.insert_at(key, hash, vacancy, &out[start..]);
+-        #[cfg(feature = "diag")]
+-        {
+-            let t2 = std::time::Instant::now();
+-            DIAG_T.with(|d| {
+-                let mut a = d.get();
+-                a[0] += (t1 - t0).as_nanos() as u64;
+-                a[1] += (t2 - t1).as_nanos() as u64;
+-                a[2] += text.len() as u64;
+-                a[3] += (out.len() - start) as u64;
+-                if out.len() - start == 1 {
+-                    a[4] += 1;
+-                }
+-                d.set(a);
+-            });
+-        }
+         Ok(())
+
+--- 22979b9 src/models/bpe.rs:4602-4652
++++ src/core/src/models/bpe.rs:3188-3224
+@@ -12,18 +12,6 @@
+         if h != 0 && cache.long.get(text.as_bytes(), h, out) {
+-            #[cfg(feature = "diag")]
+-            DIAG.with(|d| {
+-                let mut a = d.get();
+-                a[3] += 1;
+-                d.set(a);
+-            });
+             return Ok(());
+         }
+-        #[cfg(feature = "diag")]
+-        DIAG.with(|d| {
+-            let mut a = d.get();
+-            a[4] += 1;
+-            d.set(a);
+-        });
+         let start = out.len();
+-        if self.ignore_merges {
++        {
+             // Exhaustive for > 15 bytes: a miss here answers the whole-pretoken
+@@ -43,4 +31,2 @@
+             }
+-        } else {
+-            self.merge_all_raw_into(text, out)?;
+         }
+
+--- 22979b9 src/models/bpe.rs:4822-4885
++++ src/core/src/models/bpe.rs:3368-3431
+@@ -21,3 +21,3 @@
+         // Fold look-ahead only where misses probe the fold (see `process_miss`).
+-        let fold = (self.ignore_merges && !cache.seeded).then_some(&self.fold);
++        let fold = (!cache.seeded).then_some(&self.fold);
+         for p in &chunk.p[..PROBE_AHEAD] {
+
+--- 22979b9 src/models/bpe.rs:4887-4925
++++ src/core/src/models/bpe.rs:3433-3451
+@@ -10,26 +10,6 @@
+         if key == LONG_KEY {
+-            #[cfg(feature = "diag")]
+-            DIAG.with(|d| {
+-                let mut a = d.get();
+-                a[0] += 1;
+-                a[1] += 1;
+-                a[5] += text.len() as u64;
+-                d.set(a);
+-            });
+             return self.process_long_span(cache, text, hash, out);
+         }
+-        #[cfg(feature = "diag")]
+-        DIAG.with(|d| {
+-            let mut a = d.get();
+-            a[0] += 1;
+-            d.set(a);
+-        });
+         match cache.get_or_vacancy_promote(key, hash, out) {
+             Ok(()) => {
+-                #[cfg(feature = "diag")]
+-                DIAG.with(|d| {
+-                    let mut a = d.get();
+-                    a[3] += 1;
+-                    d.set(a);
+-                });
+                 Ok(())
+
+--- 22979b9 src/pre_tokenizers/scan.rs:17-42
++++ src/core/src/pre_tokenizers/scan.rs:16-22
+@@ -1,7 +1,4 @@
+-/// Which recognized tiktoken pattern this scanner reproduces. They differ in the
+-/// word run (cl100k is a plain `\p{L}+` with the contraction as its own leading
+-/// alternative; o200k / Kimi split runs by letter case and attach the
+-/// contraction as a word suffix), in whether Han runs are their own tokens
+-/// (Kimi), and in the trailing class of a punctuation run (o200k also absorbs
+-/// `/`).
++/// Which recognized tiktoken pattern this scanner reproduces (t46: only cl100k,
++/// GLM-5.2's pattern, is copied; the o200k, Qwen, Tekken, Kimi, GPT-2 and DeepSeek
++/// kinds and their scanners are not).
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -9,18 +6,2 @@
+     Cl100k,
+-    /// Qwen2/Qwen3: cl100k with single-digit numbers (`\p{N}` for `\p{N}{1,3}`).
+-    Qwen,
+-    /// Qwen3.5/3.8: [`ScanKind::Qwen`] with `\p{M}` counted as a letter (in the
+-    /// word run, out of the punctuation class).
+-    Qwen35,
+-    O200k,
+-    /// Mistral tekken: o200k with no contraction suffix and single-digit numbers.
+-    Tekken,
+-    Kimi,
+-    /// GPT-2's ByteLevel regex (`'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+|
+-    /// ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`): case-sensitive contractions, and a
+-    /// literal space as the only prefix. See [`scan_core_gpt2`].
+-    Gpt2,
+-    /// DeepSeek's three-`Split` sequence (digits, then CJK runs, then a GPT-like
+-    /// pattern), reproduced in one pass. See [`recognize_deepseek`].
+-    DeepSeek,
+ }
+
+--- 22979b9 src/pre_tokenizers/scan_simd.rs:1049-1147
++++ src/core/src/pre_tokenizers/scan_simd.rs:656-696
+@@ -16,9 +16,2 @@
+             ScanKind::Cl100k => cl100k_bulk_starts::<3>(text).map(plain),
+-            ScanKind::Qwen | ScanKind::Qwen35 => cl100k_bulk_starts::<1>(text).map(plain),
+-            ScanKind::O200k => o200k_bulk_starts::<true, true, 3, false>(b).map(plain),
+-            ScanKind::Tekken => o200k_bulk_starts::<true, false, 1, false>(b).map(plain),
+-            // (Pure ASCII holds no Han char: Kimi's grammar is o200k's here.)
+-            ScanKind::Kimi => o200k_bulk_starts::<false, true, 3, false>(b).map(plain),
+-            ScanKind::DeepSeek => deepseek_bulk_starts(b, false).map(plain),
+-            ScanKind::Gpt2 => gpt2_bulk_starts(b).map(plain),
+         };
+@@ -28,58 +21,7 @@
+     let starts = match kind {
+-        ScanKind::Cl100k | ScanKind::Qwen | ScanKind::Qwen35 => {
+-            if kind == ScanKind::Qwen35 {
+-                transcode(b, first_na, &mut buf, &mut mb, |cp| qwen35_rep(t, cp));
+-            } else {
+-                transcode(b, first_na, &mut buf, &mut mb, cl100k_reps(t));
+-            }
++        ScanKind::Cl100k => {
++            transcode(b, first_na, &mut buf, &mut mb, cl100k_reps(t));
+             // SAFETY: every byte pushed is ASCII.
+             let ascii = unsafe { std::str::from_utf8_unchecked(&buf) };
+-            if kind == ScanKind::Cl100k {
+-                cl100k_bulk_starts::<3>(ascii)
+-            } else {
+-                cl100k_bulk_starts::<1>(ascii)
+-            }
+-        }
+-        ScanKind::DeepSeek => {
+-            transcode(b, first_na, &mut buf, &mut mb, deepseek_reps(t));
+-            deepseek_bulk_starts(&buf, true)
+-        }
+-        ScanKind::Gpt2 => {
+-            // GPT-2 sees non-ASCII chars only as `\p{L}` / `\p{N}` / `\s` / other,
+-            // and its contractions and space prefix are ASCII — cl100k's stand-ins.
+-            transcode(b, first_na, &mut buf, &mut mb, cl100k_reps(t));
+-            gpt2_bulk_starts(&buf)
+-        }
+-        // The o200k family has a whole-text pass only when no char lacks a stand-in
+-        // (else scalar islands, which feed `scan_fast`'s callback faster than a
+-        // bitmap — measured). Transcoding stops at the first such char.
+-        ScanKind::O200k | ScanKind::Tekken | ScanKind::Kimi => {
+-            let kimi = kind == ScanKind::Kimi;
+-            let mut side = O200K_SIDE.take();
+-            let full = transcode_opt::<true>(
+-                b,
+-                first_na,
+-                &mut buf,
+-                &mut mb,
+-                &mut side,
+-                o200k_family_reps(t, kimi),
+-            );
+-            let starts = if !full {
+-                None
+-            } else {
+-                match kind {
+-                    ScanKind::O200k => o200k_bulk_starts_side::<true, true, 3, false>(&buf, &side),
+-                    ScanKind::Tekken => {
+-                        o200k_bulk_starts_side::<true, false, 1, false>(&buf, &side)
+-                    }
+-                    // Without a Han stand-in the text holds no Han char: o200k's
+-                    // grammar again (the common case of a few quotes or accents).
+-                    _ if memchr::memchr(0x80, &buf).is_none() => {
+-                        o200k_bulk_starts_side::<false, true, 3, false>(&buf, &side)
+-                    }
+-                    _ => o200k_bulk_starts_side::<false, true, 3, true>(&buf, &side),
+-                }
+-            };
+-            O200K_SIDE.set(side);
+-            starts
++            cl100k_bulk_starts::<3>(ascii)
+         }
+
+--- 22979b9 src/pre_tokenizers/scan_simd.rs:1323-1425
++++ src/core/src/pre_tokenizers/scan_simd.rs:772-806
+@@ -18,40 +18,7 @@
+ {
+-    use super::scan::{ScanKind, scan_core};
+-    if kind == ScanKind::DeepSeek {
+-        return match first_non_ascii(text.as_bytes()) {
+-            None => {
+-                let ok = try_scan_deepseek_bulk(text.as_bytes(), false, emit)?;
+-                debug_assert!(ok);
+-                Ok(())
+-            }
+-            Some(first_na) => scan_deepseek_transcoded(text, first_na, emit),
+-        };
+-    }
+-    if matches!(kind, ScanKind::Gpt2 | ScanKind::Qwen35) {
+-        let bs = bulk_starts(kind, text).expect("a whole-text bulk pass");
+-        for (s, e) in bs.spans(text.len()) {
+-            emit(s, e)?;
+-        }
+-        return Ok(());
+-    }
+-    if !matches!(
+-        kind,
+-        ScanKind::Cl100k | ScanKind::Qwen | ScanKind::O200k | ScanKind::Tekken | ScanKind::Kimi
+-    ) {
+-        return scan_core(kind, text, emit);
+-    }
+-    let n = text.len();
++    use super::scan::ScanKind;
+     let try_bulk = |piece: &str, base: usize, emit: &mut F| -> Result<bool, String> {
+         let e = |a: usize, b: usize| emit(a + base, b + base);
+-        let bytes = piece.as_bytes();
+-        let st = match kind {
+-            ScanKind::Cl100k => return try_scan_cl100k_bulk_cap::<3, _>(piece, e),
+-            ScanKind::Qwen => return try_scan_cl100k_bulk_cap::<1, _>(piece, e),
+-            ScanKind::Tekken => o200k_bulk_starts::<true, false, 1, false>(bytes),
+-            ScanKind::Kimi => o200k_bulk_starts::<false, true, 3, true>(bytes),
+-            _ => o200k_bulk_starts::<true, true, 3, false>(bytes),
+-        };
+-        match st {
+-            None => Ok(false),
+-            Some(st) => emit_spans(&st, bytes.len(), e).map(|()| true),
++        match kind {
++            ScanKind::Cl100k => try_scan_cl100k_bulk_cap::<3, _>(piece, e),
+         }
+@@ -65,39 +32,4 @@
+     match kind {
+-        ScanKind::Cl100k => return scan_cl100k_transcoded::<3, F>(text, first_na, emit),
+-        ScanKind::Qwen => return scan_cl100k_transcoded::<1, F>(text, first_na, emit),
+-        _ => {}
++        ScanKind::Cl100k => scan_cl100k_transcoded::<3, F>(text, first_na, emit),
+     }
+-    // o200k with non-ASCII. Most non-ASCII chars have an exact one-byte ASCII
+-    // stand-in under o200k's classes (see [`o200k_easy_rep`]), so ASCII-plus-those
+-    // stretches still take the bulk scanner via transcoding. Caseless letters and
+-    // marks (`\p{Lm}\p{Lo}\p{M}`: CJK, most scripts' vowel signs) sit in *both* of
+-    // the pattern's case classes — no ASCII byte does — so a small scalar *island*
+-    // is carved around each, cut at guaranteed pretoken boundaries (see
+-    // [`is_word_cut`]).
+-    let t = super::unicode_class::tables();
+-    let kimi = kind == ScanKind::Kimi;
+-    let mut pos = 0usize;
+-    let mut q = first_na;
+-    loop {
+-        let Some(p) = next_o200k_hard(t, b, q, kimi) else {
+-            scan_o200k_easy(kind, t, text, pos, n, &mut emit)?;
+-            break;
+-        };
+-        let mut c0 = cut_before(b, pos, p);
+-        let c1 = cut_after(b, p);
+-        // A stretch too short to amortize the bulk scanner's setup joins the island.
+-        if c0 - pos < MIN_BULK_STRETCH {
+-            c0 = pos;
+-        }
+-        if c0 > pos {
+-            scan_o200k_easy(kind, t, text, pos, c0, &mut emit)?;
+-        }
+-        scan_core(kind, &text[c0..c1], |a, e| emit(a + c0, e + c0))?;
+-        pos = c1;
+-        q = c1;
+-        if pos >= n {
+-            break;
+-        }
+-    }
+-    Ok(())
+ }
+
+--- 22979b9 src/pre_tokenizers/scan_simd.rs:2380-2400
++++ src/core/src/pre_tokenizers/scan_simd.rs:1049-1060
+@@ -7,11 +7,2 @@
+     pub static ENABLED: AtomicBool = AtomicBool::new(false);
+-    pub const PHASES: [&str; 7] = [
+-        "classify",
+-        "other",
+-        "punct_trail",
+-        "compute",
+-        "nl_split",
+-        "digit_cap",
+-        "emit",
+-    ];
+     thread_local! {
+
+--- 22979b9 src/pre_tokenizers/scan_simd.rs:3578-3765
++++ src/core/src/pre_tokenizers/scan_simd.rs:2196-2327
+@@ -10,3 +10,3 @@
+ 
+-    use super::{BulkClasses, Classes, DS_CG, DS_CL, DS_CP, DS_VL, DS_VP, DsClasses};
++    use super::{BulkClasses, Classes};
+ 
+@@ -94,21 +94,2 @@
+ 
+-    /// AVX2 [`super::classify_block_swar`].
+-    #[target_feature(enable = "avx2")]
+-    pub(super) unsafe fn classify_block(bytes: &[u8], off: usize) -> Classes {
+-        let (lo, hi, valid) = load(bytes, off);
+-        let alpha = word!(lo, hi, alpha) & valid;
+-        let digit = word!(lo, hi, |v| range(v, b'0', b'9')) & valid;
+-        let ws = word!(lo, hi, ws) & valid;
+-        let nonascii = mm(lo, hi) & valid;
+-        Classes {
+-            alpha,
+-            digit,
+-            ws,
+-            nl: word!(lo, hi, nl) & valid,
+-            other: valid & !nonascii & !(alpha | digit | ws),
+-            nonascii,
+-            sp: word!(lo, hi, |v| eq(v, b' ')) & valid,
+-            ap: word!(lo, hi, |v| eq(v, b'\'')) & valid,
+-        }
+-    }
+ 
+@@ -150,39 +131,2 @@
+ 
+-    /// AVX2 [`super::classify_block_ds_scalar`].
+-    #[target_feature(enable = "avx2")]
+-    pub(super) unsafe fn classify_block_ds<const VIRT: bool>(
+-        bytes: &[u8],
+-        off: usize,
+-    ) -> DsClasses {
+-        let (lo, hi, valid) = load(bytes, off);
+-        let ws = word!(lo, hi, ws) & valid;
+-        // ASCII controls that are not whitespace: `0x00..=0x1F` (a signed `> -1`
+-        // keeps bytes `>= 0x80` out of `< 0x20`) outside `\s`, and DEL.
+-        let low = |v: __m256i| {
+-            _mm256_and_si256(
+-                _mm256_cmpgt_epi8(_mm256_set1_epi8(0x20), v),
+-                _mm256_cmpgt_epi8(v, _mm256_set1_epi8(-1)),
+-            )
+-        };
+-        let ctrl = ((word!(lo, hi, low) & !ws) | word!(lo, hi, |v| eq(v, 0x7F))) & valid;
+-        let hib = mm(lo, hi) & valid;
+-        let mut c = DsClasses {
+-            alpha: word!(lo, hi, alpha) & valid,
+-            digit: word!(lo, hi, |v| range(v, b'0', b'9')) & valid,
+-            ws,
+-            nl: word!(lo, hi, nl) & valid,
+-            sp: word!(lo, hi, |v| eq(v, b' ')) & valid,
+-            ctrl,
+-            hi: hib,
+-            ..DsClasses::default()
+-        };
+-        if VIRT && hib != 0 {
+-            c.vl = word!(lo, hi, |v| eq(v, DS_VL)) & valid;
+-            c.vp = word!(lo, hi, |v| eq(v, DS_VP)) & valid;
+-            c.cl = word!(lo, hi, |v| eq(v, DS_CL)) & valid;
+-            c.cp = word!(lo, hi, |v| eq(v, DS_CP)) & valid;
+-            c.cg = word!(lo, hi, |v| eq(v, DS_CG)) & valid;
+-        }
+-        c
+-    }
+ }
+
+--- 22979b9 src/pre_tokenizers/unicode_class.rs:45-54
++++ src/core/src/pre_tokenizers/unicode_class.rs:45-50
+@@ -5,6 +5,2 @@
+     ws: ClassSet,     // \s
+-    han: ClassSet,    // \p{Han}
+-    ugroup: ClassSet, // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]  (the pattern's "uppercase" class)
+-    lgroup: ClassSet, // [\p{Ll}\p{Lm}\p{Lo}\p{M}]        (the pattern's "lowercase" class)
+-    psym: ClassSet,   // [\p{P}\p{S}]  (DeepSeek's punctuation-or-symbol run class)
+ }
+
+--- 22979b9 src/pre_tokenizers/unicode_class.rs:98-110
++++ src/core/src/pre_tokenizers/unicode_class.rs:67-75
+@@ -7,6 +7,2 @@
+         ws: ClassSet::from_pattern(r"\s"),
+-        han: ClassSet::from_pattern(r"\p{Han}"),
+-        ugroup: ClassSet::from_pattern(r"[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]"),
+-        lgroup: ClassSet::from_pattern(r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]"),
+-        psym: ClassSet::from_pattern(r"[\p{P}\p{S}]"),
+     })
+
+--- 22979b9 python/src/lib.rs:120-198
++++ src/native/src/lib.rs:121-196
+@@ -12,5 +12,2 @@
+     if let (Some(off), false) = (list_items_offset(py), cached.is_empty()) {
+-        if values.len() >= PARALLEL_LIST_MIN && fastokens::fanout::threads() > 1 {
+-            return u32_list_parallel(py, values, cached, off);
+-        }
+         // SAFETY: a fresh list of `values.len()` NULL slots; each slot is written
+
+--- 22979b9 python/src/lib.rs:441-458
++++ src/native/src/lib.rs:202-216
+@@ -14,5 +14,2 @@
+     data: EncodingData,
+-    /// `ids` as a list built ahead of time (by `encode_batch`, in parallel with
+-    /// the others), handed out by the first `ids` access. Cleared by any edit.
+-    prebuilt_ids: Option<Py<PyList>>,
+ }
+
+--- 22979b9 python/src/lib.rs:460-470
++++ src/native/src/lib.rs:218-227
+@@ -3,9 +3,8 @@
+     pub ids: Vec<u32>,
+-    attention_mask: Option<Vec<u32>>,
++    // t46: written by from_processed's scan (window work, kept), read only by
++    // getters and padding that are not copied.
++    #[allow(dead_code)]
+     type_ids: Option<Vec<u32>>,
++    #[allow(dead_code)]
+     special_tokens_mask: Option<Vec<u32>>,
+-    pub n_sequences: usize,
+-    // Backing storage for set-only properties (`None`: the defaults).
+-    _sequence_ids: Option<Vec<Option<i64>>>,
+-    _word_ids: Option<Vec<Option<i64>>>,
+ }
+
+--- 22979b9 python/src/lib.rs:496-506
++++ src/native/src/lib.rs:229-235
+@@ -1,10 +1,6 @@
+-    pub fn make(ids: Vec<u32>, attention_mask: Option<Vec<u32>>) -> Self {
++    pub fn make(ids: Vec<u32>) -> Self {
+         Self {
+             ids,
+-            attention_mask,
+             type_ids: None,
+             special_tokens_mask: None,
+-            n_sequences: 1,
+-            _sequence_ids: None,
+-            _word_ids: None,
+         }
+
+--- 22979b9 python/src/lib.rs:508-517
++++ src/native/src/lib.rs:237-246
+@@ -7,3 +7,3 @@
+             special_tokens_mask: nondefault(processed.special_tokens_mask),
+-            ..Self::make(processed.ids, None)
++            ..Self::make(processed.ids)
+         }
+
+--- 22979b9 python/src/lib.rs:658-664
++++ src/native/src/lib.rs:251-254
+@@ -2,6 +2,3 @@
+     fn py_ids<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+-        match self.prebuilt_ids.take() {
+-            Some(list) => Ok(list.into_bound(py)),
+-            None => u32_list(py, &self.data.ids),
+-        }
++        u32_list(py, &self.data.ids)
+     }
+
+--- 22979b9 python/src/lib.rs:674-677
++++ src/native/src/lib.rs:255-258
+@@ -2,3 +2,3 @@
+     fn set_py_ids(&mut self, value: Vec<u32>) {
+-        self.ids = value;
++        self.data.ids = value;
+     }
+
+--- 22979b9 python/src/lib.rs:920-932
++++ src/native/src/lib.rs:264-268
+@@ -1,12 +1,4 @@
+-/// An encoding of `processed`, padded as `pad` says for a batch whose longest
+-/// encoding has `longest` tokens.
+-fn build_encoding(
+-    processed: ProcessedEncoding,
+-    pad: Option<&PaddingConfig>,
+-    longest: usize,
+-) -> EncodingData {
+-    let mut enc = EncodingData::from_processed(processed);
+-    if let Some(p) = pad {
+-        enc.pad_to(p.target(longest), p.direction, p.pad_id, p.pad_type_id);
+-    }
++/// An encoding of `processed` (t46: no padding, GLM-5.2 has none).
++fn build_encoding(processed: ProcessedEncoding) -> EncodingData {
++    let enc = EncodingData::from_processed(processed);
+     enc
+
+--- 22979b9 python/src/lib.rs:969-979
++++ src/native/src/lib.rs:272-280
+@@ -8,4 +8,2 @@
+     inner: fastokens::Tokenizer,
+-    /// Cached JSON of the current post-processor (for the getter).
+-    post_processor_json: Option<String>,
+ }
+
+--- 22979b9 python/src/lib.rs:998-1002
++++ src/native/src/lib.rs:298-301
+@@ -2,4 +2,3 @@
+     fn single_encoding(&self, processed: ProcessedEncoding) -> EncodingData {
+-        let n = processed.ids.len();
+-        build_encoding(processed, self.inner.padding(), n)
++        build_encoding(processed)
+     }
+
+--- 22979b9 python/src/lib.rs:1047-1053
++++ src/native/src/lib.rs:304-306
+@@ -1,7 +1,3 @@
+-fn added_token_policy(split_special_tokens: bool) -> fastokens::AddedTokenPolicy {
+-    if split_special_tokens {
+-        fastokens::AddedTokenPolicy::SkipSpecial
+-    } else {
+-        fastokens::AddedTokenPolicy::All
+-    }
++fn added_token_policy(_split_special_tokens: bool) -> fastokens::AddedTokenPolicy {
++    fastokens::AddedTokenPolicy::All
+ }
+
+--- 22979b9 python/src/lib.rs:1058-1063
++++ src/native/src/lib.rs:311-314
+@@ -3,4 +3,2 @@
+     assert!(std::mem::align_of::<PyEncoding>() <= 16);
+-    assert!(std::mem::align_of::<PyPostProcessor>() <= 16);
+-    assert!(std::mem::align_of::<PyDecodeStream>() <= 16);
+ };
+
+--- 22979b9 python/src/lib.rs:1094-1108
++++ src/native/src/lib.rs:345-354
+@@ -8,8 +8,3 @@
+         let data = self.read().single_encoding(processed);
+-        // A long result's list is built now, while the pool is still warm from
+-        // encoding it, rather than on the first `ids` read.
+-        let prebuilt_ids = prebuild_lists(py, std::slice::from_ref(&data))?
+-            .pop()
+-            .flatten();
+-        Py::new(py, PyEncoding { data, prebuilt_ids })
++        Py::new(py, PyEncoding { data })
+     }
+
+--- 22979b9 python/src/lib.rs:1164-1187
++++ src/native/src/lib.rs:359-375
+@@ -9,6 +9,2 @@
+             serde_json::from_str(json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+-        let post_processor_json = value
+-            .get("post_processor")
+-            .filter(|v| !v.is_null())
+-            .map(|v| v.to_string());
+         let inner = py
+@@ -19,6 +15,3 @@
+             .map_err(PyValueError::new_err)?;
+-        Ok(Self::with_state(TokenizerState {
+-            inner,
+-            post_processor_json,
+-        }))
++        Ok(Self::with_state(TokenizerState { inner }))
+     }
+
+--- 22979b9 python/src/lib.rs:2045-2052
++++ src/native/src/lib.rs:446-451
+@@ -3,5 +3,3 @@
+     m.add_class::<PyEncoding>()?;
+-    m.add_class::<PyPostProcessor>()?;
+     m.add_class::<PyTokenizer>()?;
+-    m.add_class::<PyDecodeStream>()?;
+     Ok(())
