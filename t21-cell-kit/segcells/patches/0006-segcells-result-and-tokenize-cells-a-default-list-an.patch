@@ -1,0 +1,488 @@
+From 1b2b20d021eb2bb1c404e19d470380e79ad1e103 Mon Sep 17 00:00:00 2001
+From: ly989264 <ly989264@users.noreply.github.com>
+Date: Tue, 10 Nov 2026 11:57:18 +0800
+Subject: [PATCH 6/6] segcells: result and tokenize cells; a default list and
+ optional cells
+
+A-result.seg-off builds, for every request's ids, the result arrays an
+encode builds (ProcessedEncoding::from_ids) and runs the Python binding's
+scan of both side arrays, through a new hook in post_processors.
+D-tokenize.seg-off tokenizes every request's text segments one by one
+with Tokenizer::scan_text_segment into one reused vector, through a new
+hook. `list` prints the default cells (E-insert.seg-on512, B-split,
+C-hits, A-result, D-tokenize); `list --all` adds E-insert.seg-on1 and
+CE-replay.seg-on512.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ examples/segcells.rs   | 212 +++++++++++++++++++++++++++++++++++------
+ src/lib.rs             |  31 ++++++
+ src/post_processors.rs |  22 +++++
+ 3 files changed, 236 insertions(+), 29 deletions(-)
+
+diff --git a/examples/segcells.rs b/examples/segcells.rs
+index 6cb31e9..934dc70 100644
+--- a/examples/segcells.rs
++++ b/examples/segcells.rs
+@@ -8,8 +8,9 @@
+ //! segcells calibrate --cell C --config K --dir D --kit-tok DIR --tokenizer FILE [--expected FILE]
+ //! ```
+ //!
+-//! The cells, and the part each one runs in its measured loop (`list` prints them
+-//! in the cell-list format of the measurement kit's CONTRACT):
++//! The cells, and the part each one runs in its measured loop (`list` prints the
++//! default ones in the cell-list format of the measurement kit's CONTRACT;
++//! `list --all` adds the optional `E-insert.seg-on1` and `CE-replay.seg-on512`):
+ //!
+ //! - `E-insert.seg-on512`, `E-insert.seg-on1`: a new cache, then
+ //!   `SegmentCache::insert` of every distinct segment of the requests in the
+@@ -20,6 +21,13 @@
+ //!   segment looked up and, on a miss, inserted with its precomputed ids: lookups
+ //!   and writes in the proportion the traffic gives, without tokenizing.
+ //! - `B-split.seg-off`: the added-token split of every request, nothing else.
++//! - `A-result.seg-off`: for every request's ids, the result arrays an encode
++//!   builds (`ProcessedEncoding::from_ids`: zeroed `type_ids` and
++//!   `special_tokens_mask`) and the Python binding's scan of both for a
++//!   non-default value, then freed.
++//! - `D-tokenize.seg-off`: every request's text segments tokenized one by one
++//!   (`scan_text_segment`, what an encode does for a segment it does not take
++//!   from the cache) into one reused vector.
+ //! - `C-hits.seg-on512`: a cache filled with every segment beforehand, then every
+ //!   request in order through `SegmentCache::encode`, all hits: the hit path
+ //!   alone, on the requests the Python driver's `C-prod` cell encodes.
+@@ -55,10 +63,11 @@ use std::{
+ 
+ use clap::{Args, Parser, Subcommand};
+ use fastokens::{
+-    __bench_identity_segments, __bench_segcache_fixed_key, __bench_segcache_get,
+-    __bench_segcache_hit, __bench_segcache_insert, __bench_segcache_key, __bench_segcache_new,
+-    __bench_segcache_stats, AddedTokenPolicy, BenchSegmentCache, SegmentCacheStats, Tokenizer,
+-    TokenizerOptions, added_tokens::Segment,
++    __bench_identity_segments, __bench_result_arrays, __bench_scan_text_segment,
++    __bench_segcache_fixed_key, __bench_segcache_get, __bench_segcache_hit,
++    __bench_segcache_insert, __bench_segcache_key, __bench_segcache_new, __bench_segcache_stats,
++    AddedTokenPolicy, BenchSegmentCache, SegmentCacheStats, Tokenizer, TokenizerOptions,
++    added_tokens::Segment,
+ };
+ use serde_json::{Map, Value, json};
+ 
+@@ -85,6 +94,8 @@ enum Mode {
+     Replay,
+     Split,
+     Hits,
++    Result,
++    Tokenize,
+ }
+ 
+ impl Mode {
+@@ -94,6 +105,8 @@ impl Mode {
+             Mode::Replay => "replay",
+             Mode::Split => "split",
+             Mode::Hits => "hits",
++            Mode::Result => "result",
++            Mode::Tokenize => "tokenize",
+         }
+     }
+ }
+@@ -110,7 +123,9 @@ struct CellSpec {
+     op: Mode,
+     target: &'static str,
+     role: &'static str,
+-    configs: &'static [&'static str],
++    /// The configs, each with whether the default cell list (`list`) has it;
++    /// `list --all` lists every one.
++    configs: &'static [(&'static str, bool)],
+ }
+ 
+ const CELLS: &[CellSpec] = &[
+@@ -121,16 +136,7 @@ const CELLS: &[CellSpec] = &[
+         op: Mode::Insert,
+         target: "E",
+         role: "dominant",
+-        configs: &["seg-on512", "seg-on1"],
+-    },
+-    CellSpec {
+-        name: "CE-replay",
+-        input: "prod",
+-        pool: "off",
+-        op: Mode::Replay,
+-        target: "CE",
+-        role: "mixed",
+-        configs: &["seg-on512"],
++        configs: &[("seg-on512", true), ("seg-on1", false)],
+     },
+     CellSpec {
+         name: "B-split",
+@@ -139,7 +145,7 @@ const CELLS: &[CellSpec] = &[
+         op: Mode::Split,
+         target: "B",
+         role: "dominant",
+-        configs: &["seg-off"],
++        configs: &[("seg-off", true)],
+     },
+     CellSpec {
+         name: "C-hits",
+@@ -148,7 +154,34 @@ const CELLS: &[CellSpec] = &[
+         op: Mode::Hits,
+         target: "C",
+         role: "dominant",
+-        configs: &["seg-on512"],
++        configs: &[("seg-on512", true)],
++    },
++    CellSpec {
++        name: "A-result",
++        input: "prod",
++        pool: "off",
++        op: Mode::Result,
++        target: "A",
++        role: "dominant",
++        configs: &[("seg-off", true)],
++    },
++    CellSpec {
++        name: "D-tokenize",
++        input: "prod",
++        pool: "off",
++        op: Mode::Tokenize,
++        target: "D",
++        role: "dominant",
++        configs: &[("seg-off", true)],
++    },
++    CellSpec {
++        name: "CE-replay",
++        input: "prod",
++        pool: "off",
++        op: Mode::Replay,
++        target: "CE",
++        role: "mixed",
++        configs: &[("seg-on512", false)],
+     },
+ ];
+ 
+@@ -161,8 +194,12 @@ struct Cli {
+ 
+ #[derive(Subcommand, Debug)]
+ enum Cmd {
+-    /// The cell list, one line per (cell, config), tab-separated with a header.
+-    List,
++    /// The default cell list, one line per (cell, config), tab-separated with a
++    /// header; with --all, also the optional cells.
++    List {
++        #[arg(long)]
++        all: bool,
++    },
+     /// One measured run under the file contract.
+     Run(RunArgs),
+     /// Time a few iterations after the warm-up and write calibrate.json.
+@@ -751,6 +788,8 @@ struct PassResult {
+     miss_bytes: u64,
+     entries: u64,
+     cache_bytes: u64,
++    /// Requests whose result had a side array with a non-default value (result).
++    nondefault: u64,
+ }
+ 
+ /// One piece of a request, ready for the measured loop: an added token's id, or
+@@ -787,6 +826,10 @@ enum Work<'s> {
+         /// Per cached request: its pieces.
+         reqs: Vec<Vec<Piece<'s>>>,
+     },
++    /// Every request's ids, moved in and out of their slot by each pass.
++    Result(std::cell::RefCell<Vec<Vec<u32>>>),
++    /// Every request's pieces.
++    Tokenize(Vec<Vec<Piece<'s>>>),
+ }
+ 
+ /// The fixed size of a pass: what every pass of the prepared work goes over.
+@@ -819,10 +862,45 @@ fn prepare<'s>(
+     spec: &CellSpec,
+     budget: usize,
+     s: &'s Setup,
++    tok: &Tokenizer,
+ ) -> Result<(Work<'s>, PassSize, Value), String> {
+     let cached = || s.prompts.iter().filter(|p| p.cached);
+     let all_tokens: u64 = s.prompts.iter().map(|p| p.tokens as u64).sum();
+     match spec.op {
++        Mode::Result => {
++            let slots: Vec<Vec<u32>> = s
++                .prompts
++                .iter()
++                .map(|p| {
++                    let mut v = Vec::with_capacity(p.tokens);
++                    s.prompt_ids(p, &mut v);
++                    v
++                })
++                .collect();
++            let z = PassSize {
++                ops: slots.len() as u64,
++                tokens: all_tokens,
++            };
++            let facts = json!({"requests_per_iteration": slots.len(),
++                               "largest_request_tokens": slots.iter().map(Vec::len).max()});
++            Ok((Work::Result(std::cell::RefCell::new(slots)), z, facts))
++        }
++        Mode::Tokenize => {
++            let mut probe = Vec::new();
++            match __bench_scan_text_segment(tok, "x", &mut probe) {
++                Ok(true) => {}
++                Ok(false) => return Err("tokenize: this tokenizer has no scanner path".into()),
++                Err(e) => return Err(format!("tokenize: {e}")),
++            }
++            let reqs: Vec<Vec<Piece<'s>>> = s.prompts.iter().map(|p| pieces(s, p)).collect();
++            let z = PassSize {
++                ops: ops_of(&reqs),
++                tokens: all_tokens,
++            };
++            let facts = json!({"requests_per_iteration": reqs.len(), "segments_per_iteration": z.ops,
++                               "requests_not_split": s.prompts.iter().filter(|p| !p.cached).count()});
++            Ok((Work::Tokenize(reqs), z, facts))
++        }
+         Mode::Insert => {
+             let mut work = Vec::new();
+             let mut z = PassSize::default();
+@@ -982,6 +1060,7 @@ fn pass_replay(
+         miss_bytes: st.miss_bytes,
+         entries: st.entries as u64,
+         cache_bytes: st.bytes as u64,
++        nondefault: 0,
+     }
+ }
+ 
+@@ -1037,6 +1116,67 @@ fn pass_hits(
+         miss_bytes: after.miss_bytes - before.miss_bytes,
+         entries: after.entries as u64,
+         cache_bytes: after.bytes as u64,
++        nondefault: 0,
++    }
++}
++
++/// One pass of `result`: for every request, the result arrays an encode builds
++/// for its ids and the binding's check of them; the ids move in and out of
++/// their slot, so only the two side arrays are allocated and freed.
++#[inline(never)]
++fn pass_result(
++    slots: &std::cell::RefCell<Vec<Vec<u32>>>,
++    z: PassSize,
++    mut first: Option<&mut Blake2b>,
++) -> PassResult {
++    let mut slots = slots.borrow_mut();
++    let mut nondefault = 0u64;
++    for slot in slots.iter_mut() {
++        let (ids, nd) = __bench_result_arrays(std::mem::take(slot));
++        nondefault += u64::from(nd);
++        if let Some(h) = first.as_deref_mut() {
++            ids_update(h, &ids);
++        }
++        *slot = ids;
++    }
++    PassResult {
++        ops: z.ops,
++        tokens: z.tokens,
++        nondefault,
++        ..PassResult::default()
++    }
++}
++
++/// One pass of `tokenize`: every request's text segments tokenized one by one
++/// into one reused vector, the added tokens' ids between them.
++#[inline(never)]
++fn pass_tokenize(
++    tok: &Tokenizer,
++    reqs: &[Vec<Piece<'_>>],
++    z: PassSize,
++    out: &mut Vec<u32>,
++    mut first: Option<&mut Blake2b>,
++) -> PassResult {
++    let mut tokens = 0u64;
++    for r in reqs {
++        out.clear();
++        for x in r {
++            match *x {
++                Piece::Token(id) => out.push(id),
++                Piece::Text(t, _) => {
++                    __bench_scan_text_segment(tok, t, out).expect("scan_text_segment");
++                }
++            }
++        }
++        tokens += out.len() as u64;
++        if let Some(h) = first.as_deref_mut() {
++            ids_update(h, out);
++        }
++    }
++    PassResult {
++        ops: z.ops,
++        tokens,
++        ..PassResult::default()
+     }
+ }
+ 
+@@ -1053,6 +1193,8 @@ fn run_pass(
+         Work::Replay { reqs, next } => pass_replay(reqs, next, budget, z, out, first),
+         Work::Split(texts) => pass_split(texts, tok, z),
+         Work::Hits { cache, reqs } => pass_hits(cache, reqs, z, out, first),
++        Work::Result(slots) => pass_result(slots, z, first),
++        Work::Tokenize(reqs) => pass_tokenize(tok, reqs, z, out, first),
+     }
+ }
+ 
+@@ -1061,7 +1203,7 @@ fn run_pass(
+ fn main() {
+     let cli = Cli::parse();
+     let r = match &cli.cmd {
+-        Cmd::List => list(),
++        Cmd::List { all } => list(*all),
+         Cmd::Run(a) => run_cell(&a.c, Some(a)),
+         Cmd::Calibrate(c) => run_cell(c, None),
+     };
+@@ -1071,12 +1213,15 @@ fn main() {
+     }
+ }
+ 
+-fn list() -> Result<(), String> {
++fn list(all: bool) -> Result<(), String> {
+     let mut out = io::stdout().lock();
+     let w = |out: &mut io::StdoutLock, cols: &[&str]| writeln!(out, "{}", cols.join("\t"));
+     w(&mut out, &LIST_COLUMNS).map_err(|e| e.to_string())?;
+     for c in CELLS {
+-        for k in c.configs {
++        for (k, default) in c.configs {
++            if !(all || *default) {
++                continue;
++            }
+             let id = format!("{}.{k}", c.name);
+             w(
+                 &mut out,
+@@ -1128,11 +1273,12 @@ fn run_cell(c: &CommonArgs, run: Option<&RunArgs>) -> Result<(), String> {
+         .iter()
+         .find(|s| s.name == c.cell)
+         .ok_or_else(|| format!("unknown cell {} (see: segcells list)", c.cell))?;
+-    if !spec.configs.contains(&c.config.as_str()) {
++    if !spec.configs.iter().any(|(k, _)| *k == c.config) {
++        let names: Vec<&str> = spec.configs.iter().map(|(k, _)| *k).collect();
+         return Err(format!(
+             "cell {} runs in config {}, not {}",
+             spec.name,
+-            spec.configs.join(", "),
++            names.join(", "),
+             c.config
+         ));
+     }
+@@ -1174,7 +1320,7 @@ fn run_cell(c: &CommonArgs, run: Option<&RunArgs>) -> Result<(), String> {
+     }
+     let s = setup(&prompts, c.per_client, &tok)?;
+     let input = input_of(spec, &s, c.per_client);
+-    let (work, size, work_facts) = prepare(spec, budget, &s)?;
++    let (work, size, work_facts) = prepare(spec, budget, &s, &tok)?;
+     let mut out: Vec<u32> =
+         Vec::with_capacity(s.prompts.iter().map(|p| p.tokens).max().unwrap_or(0));
+     let loaded = loaded_facts();
+@@ -1186,7 +1332,7 @@ fn run_cell(c: &CommonArgs, run: Option<&RunArgs>) -> Result<(), String> {
+     let warm = run_pass(&tok, &work, budget, size, &mut out, Some(&mut h));
+     let mut checks = Map::new();
+     let ids_digest = match spec.op {
+-        Mode::Replay | Mode::Hits => {
++        Mode::Replay | Mode::Hits | Mode::Result | Mode::Tokenize => {
+             let d = hex(&h.finish());
+             if d != input.ids_digest || warm.tokens != input.tokens {
+                 return Err(format!(
+@@ -1201,6 +1347,14 @@ fn run_cell(c: &CommonArgs, run: Option<&RunArgs>) -> Result<(), String> {
+                 }
+                 checks.insert("warmup_misses".into(), json!(0));
+             }
++            if spec.op == Mode::Result {
++                // GLM's post-processor adds no token: both side arrays stay
++                // default, so the binding keeps neither.
++                checks.insert(
++                    "requests_with_nondefault_side_arrays".into(),
++                    json!(warm.nondefault),
++                );
++            }
+             d
+         }
+         Mode::Split => {
+@@ -1396,7 +1550,7 @@ fn segcache_json(
+     st0: Option<SegmentCacheStats>,
+     st1: Option<SegmentCacheStats>,
+ ) -> Value {
+-    if spec.op == Mode::Split {
++    if matches!(spec.op, Mode::Split | Mode::Result | Mode::Tokenize) {
+         return Value::Null;
+     }
+     let (before, after) = match (st0, st1) {
+diff --git a/src/lib.rs b/src/lib.rs
+index d799e01..472b691 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -21,6 +21,37 @@ pub use self::segment_cache::bench::{
+     BenchSegmentCache,
+ };
+ 
++#[cfg(feature = "bench-cells")]
++#[doc(hidden)]
++pub use self::post_processors::bench::__bench_result_arrays;
++
++/// Benchmark-only hook for `examples/segcells.rs`: the tokenization of one text
++/// segment between added tokens that an encode's scanner path makes when the
++/// segment is not cached ([`Tokenizer`]'s `scan_text_segment`), appended to
++/// `out`, called through a pointer so that it stays a frame of its own in a
++/// profile. `Ok(false)`: the tokenizer has no scanner, nothing appended. Built
++/// only with the `bench-cells` feature.
++#[cfg(feature = "bench-cells")]
++#[doc(hidden)]
++pub fn __bench_scan_text_segment(
++    tok: &Tokenizer,
++    text: &str,
++    out: &mut Vec<u32>,
++) -> Result<bool, Error> {
++    let Some(kind) = tok.scan_kind else {
++        return Ok(false);
++    };
++    type Scan = for<'t, 's, 'o> fn(
++        &'t Tokenizer,
++        crate::pre_tokenizers::scan::ScanKind,
++        &'s str,
++        &'o mut Vec<u32>,
++    ) -> Result<(), Error>;
++    let f: Scan = Tokenizer::scan_text_segment;
++    std::hint::black_box(f)(tok, kind, text, out)?;
++    Ok(true)
++}
++
+ /// Benchmark-only hook for `examples/segcells.rs`: the added-token split of
+ /// `input` that the scanner path of an encode makes ([`Tokenizer`]'s
+ /// `identity_segments` under [`AddedTokenPolicy::All`], what the Python
+diff --git a/src/post_processors.rs b/src/post_processors.rs
+index f01a7a3..c8424f7 100644
+--- a/src/post_processors.rs
++++ b/src/post_processors.rs
+@@ -272,6 +272,28 @@ impl PostProcessor {
+     }
+ }
+ 
++/// Benchmark-only hook for `examples/segcells.rs`: the result arrays an encode
++/// builds for `ids` and the Python binding then checks. Built only with the
++/// `bench-cells` feature; not part of the public API.
++#[cfg(feature = "bench-cells")]
++pub(crate) mod bench {
++    use super::{Encoding, ProcessedEncoding};
++
++    /// [`ProcessedEncoding::from_ids`] of `ids` (called through a pointer, so
++    /// that it stays a frame of its own in a profile), then the binding's check
++    /// of each side array for a non-default value (`EncodingData::from_processed`
++    /// scans both), then the side arrays are freed. Returns the ids and whether a
++    /// side array held a non-default value.
++    pub fn __bench_result_arrays(ids: Vec<u32>) -> (Vec<u32>, bool) {
++        let f: fn(Vec<u32>) -> ProcessedEncoding = <ProcessedEncoding as Encoding>::from_ids;
++        let p = std::hint::black_box(f)(ids);
++        let nondefault = |v: &[u32]| v.iter().any(|&x| x != 0);
++        let type_ids = nondefault(&p.type_ids);
++        let mask = nondefault(&p.special_tokens_mask);
++        (p.ids, type_ids | mask)
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-- 
+2.54.0 (Apple Git-157)
+

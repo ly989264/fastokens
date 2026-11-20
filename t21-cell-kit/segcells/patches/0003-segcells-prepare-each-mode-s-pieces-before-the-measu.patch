@@ -1,0 +1,471 @@
+From 63fe5cf61f890861aeb942872b23a7d0430a0933 Mon Sep 17 00:00:00 2001
+From: ly989264 <ly989264@users.noreply.github.com>
+Date: Tue, 10 Nov 2026 10:59:46 +0800
+Subject: [PATCH 3/6] segcells: prepare each mode's pieces before the measured
+ passes
+
+The loops only walk precomputed text slices and ids; a pass's size is
+counted once while preparing.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ examples/segcells.rs | 274 +++++++++++++++++++++++++++----------------
+ 1 file changed, 176 insertions(+), 98 deletions(-)
+
+diff --git a/examples/segcells.rs b/examples/segcells.rs
+index 1201f1e..724fd5a 100644
+--- a/examples/segcells.rs
++++ b/examples/segcells.rs
+@@ -544,31 +544,78 @@ struct PassResult {
+     /// Lookups that hit and missed (replay, hits), from the cache's own counters.
+     hits: u64,
+     misses: u64,
+-    /// The cache at the end of the pass (insert, replay).
++    /// The cache at the end of the pass (insert, replay, hits).
+     entries: u64,
+     cache_bytes: u64,
+ }
+ 
++/// One piece of a request, ready for the measured loop: an added token's id, or
++/// a text segment with its ids computed beforehand.
++#[derive(Clone, Copy)]
++enum Piece<'s> {
++    Token(u32),
++    Text(&'s str, &'s [u32]),
++}
++
+ struct InsertWork<'s> {
+     key: u64,
+     text: &'s [u8],
+     ids: &'s [u32],
+ }
+ 
+-/// Work prepared once, outside the measured passes.
++/// Work prepared once, outside the measured passes, so that a pass only walks it.
+ enum Work<'s> {
+     Insert(Vec<InsertWork<'s>>),
+-    Replay,
+-    Split,
++    /// The requests an encode sends through the cache, in order.
++    Replay(Vec<Vec<Piece<'s>>>),
++    /// Every request.
++    Split(Vec<&'s str>),
+     Hits {
+         cache: BenchSegmentCache,
+-        /// Per cached request: its pieces, without the segments the cache does
+-        /// not hold (too large for the budget).
+-        reqs: Vec<(u32, Vec<Occ>)>,
++        /// Per cached request (its index in `Setup::prompts`): its pieces, without
++        /// the segments the cache does not hold (too large for the budget).
++        reqs: Vec<(u32, Vec<Piece<'s>>)>,
+     },
+ }
+ 
+-fn prepare<'s>(a: &Args, s: &'s Setup) -> (Work<'s>, Value) {
++/// The fixed size of a pass: what every pass of the prepared work goes over.
++#[derive(Clone, Copy, Default)]
++struct PassSize {
++    ops: u64,
++    tokens: u64,
++    bytes: u64,
++}
++
++fn pieces<'s>(s: &'s Setup, p: &'s Prompt) -> Vec<Piece<'s>> {
++    p.occs
++        .iter()
++        .map(|o| match *o {
++            Occ::Token(id) => Piece::Token(id),
++            Occ::Text { start, end, uniq } => {
++                Piece::Text(&p.text[start as usize..end as usize], s.uniq_ids(uniq))
++            }
++        })
++        .collect()
++}
++
++fn size_of(reqs: &[&[Piece<'_>]]) -> PassSize {
++    let mut z = PassSize::default();
++    for r in reqs {
++        for x in r.iter() {
++            match *x {
++                Piece::Token(_) => z.tokens += 1,
++                Piece::Text(t, ids) => {
++                    z.ops += 1;
++                    z.bytes += t.len() as u64;
++                    z.tokens += ids.len() as u64;
++                }
++            }
++        }
++    }
++    z
++}
++
++fn prepare<'s>(a: &Args, s: &'s Setup) -> (Work<'s>, PassSize, Value) {
+     let budget = a.budget_mib << 20;
+     match a.mode {
+         Mode::Insert => {
+@@ -576,37 +623,65 @@ fn prepare<'s>(a: &Args, s: &'s Setup) -> (Work<'s>, Value) {
+             // first-sent order: what a cold cache inserts, once each.
+             let mut seen = vec![false; s.uniq.len()];
+             let mut work = Vec::new();
++            let mut z = PassSize::default();
+             for p in s.prompts.iter().filter(|p| p.cached) {
+                 for o in &p.occs {
+                     if let Occ::Text { uniq, .. } = *o
+                         && !std::mem::replace(&mut seen[uniq as usize], true)
+                     {
+                         let t = s.uniq_text(&s.uniq[uniq as usize]).as_bytes();
++                        let ids = s.uniq_ids(uniq);
++                        z.ops += 1;
++                        z.bytes += t.len() as u64;
++                        z.tokens += ids.len() as u64;
+                         work.push(InsertWork {
+                             key: __bench_segcache_fixed_key(t),
+                             text: t,
+-                            ids: s.uniq_ids(uniq),
++                            ids,
+                         });
+                     }
+                 }
+             }
+-            let n = work.len();
+-            (Work::Insert(work), json!({"inserts_per_pass": n}))
++            (Work::Insert(work), z, json!({"inserts_per_pass": z.ops}))
++        }
++        Mode::Replay => {
++            let reqs: Vec<Vec<Piece<'s>>> = s
++                .prompts
++                .iter()
++                .filter(|p| p.cached)
++                .map(|p| pieces(s, p))
++                .collect();
++            let z = size_of(&reqs.iter().map(Vec::as_slice).collect::<Vec<_>>());
++            (
++                Work::Replay(reqs),
++                z,
++                json!({"requests_per_pass": s.prompts.iter().filter(|p| p.cached).count()}),
++            )
++        }
++        Mode::Split => {
++            let texts: Vec<&str> = s.prompts.iter().map(|p| p.text.as_str()).collect();
++            let z = PassSize {
++                ops: s.prompts.iter().map(|p| p.pieces as u64).sum(),
++                tokens: s.prompts.iter().map(|p| p.tokens as u64).sum(),
++                bytes: texts.iter().map(|t| t.len() as u64).sum(),
++            };
++            (
++                Work::Split(texts),
++                z,
++                json!({"requests_per_pass": s.prompts.len()}),
++            )
+         }
+-        Mode::Replay => (Work::Replay, json!({})),
+-        Mode::Split => (Work::Split, json!({})),
+         Mode::Hits => {
+             // Fill a cache the way the traffic does (each segment inserted at its
+             // first miss), then keep only the segments it holds.
+             let cache = __bench_segcache_new(budget);
+             let mut out = Vec::new();
+             for p in s.prompts.iter().filter(|p| p.cached) {
+-                for o in &p.occs {
+-                    if let Occ::Text { start, end, uniq } = *o {
+-                        let t = &p.text[start as usize..end as usize];
++                for x in pieces(s, p) {
++                    if let Piece::Text(t, ids) = x {
+                         if !__bench_segcache_hit(&cache, t, &mut out) {
+                             let k = __bench_segcache_key(&cache, t.as_bytes());
+-                            __bench_segcache_insert(&cache, k, t.as_bytes(), s.uniq_ids(uniq));
++                            __bench_segcache_insert(&cache, k, t.as_bytes(), ids);
+                         }
+                         out.clear();
+                     }
+@@ -615,15 +690,14 @@ fn prepare<'s>(a: &Args, s: &'s Setup) -> (Work<'s>, Value) {
+             let mut reqs = Vec::new();
+             let (mut dropped, mut dropped_bytes) = (0u64, 0u64);
+             for (pi, p) in s.prompts.iter().enumerate().filter(|(_, p)| p.cached) {
+-                let mut occs = Vec::with_capacity(p.occs.len());
+-                for o in &p.occs {
+-                    match *o {
+-                        Occ::Token(_) => occs.push(*o),
+-                        Occ::Text { start, end, .. } => {
+-                            let t = &p.text[start as usize..end as usize];
++                let mut kept = Vec::with_capacity(p.occs.len());
++                for x in pieces(s, p) {
++                    match x {
++                        Piece::Token(_) => kept.push(x),
++                        Piece::Text(t, _) => {
+                             out.clear();
+                             if __bench_segcache_hit(&cache, t, &mut out) {
+-                                occs.push(*o);
++                                kept.push(x);
+                             } else {
+                                 dropped += 1;
+                                 dropped_bytes += t.len() as u64;
+@@ -631,12 +705,14 @@ fn prepare<'s>(a: &Args, s: &'s Setup) -> (Work<'s>, Value) {
+                         }
+                     }
+                 }
+-                reqs.push((pi as u32, occs));
++                reqs.push((pi as u32, kept));
+             }
++            let z = size_of(&reqs.iter().map(|(_, v)| v.as_slice()).collect::<Vec<_>>());
+             let st = __bench_segcache_stats(&cache);
+             let facts = json!({"filled": stats_json(&st), "segments_not_held": dropped,
+-                               "segment_bytes_not_held": dropped_bytes});
+-            (Work::Hits { cache, reqs }, facts)
++                               "segment_bytes_not_held": dropped_bytes,
++                               "requests_per_pass": reqs.len()});
++            (Work::Hits { cache, reqs }, z, facts)
+         }
+     }
+ }
+@@ -647,134 +723,136 @@ fn stats_json(s: &SegmentCacheStats) -> Value {
+ }
+ 
+ #[inline(never)]
+-fn pass_insert(w: &[InsertWork<'_>], budget: usize) -> PassResult {
++fn pass_insert(w: &[InsertWork<'_>], budget: usize, z: PassSize) -> PassResult {
+     let cache = __bench_segcache_new(budget);
+-    let mut r = PassResult::default();
+     for x in w {
+         __bench_segcache_insert(&cache, x.key, x.text, x.ids);
+-        r.ops += 1;
+-        r.tokens += x.ids.len() as u64;
+-        r.bytes += x.text.len() as u64;
+     }
+     let st = __bench_segcache_stats(&cache);
+-    r.entries = st.entries as u64;
+-    r.cache_bytes = st.bytes as u64;
+     drop(cache);
+-    r
++    PassResult {
++        ops: z.ops,
++        tokens: z.tokens,
++        bytes: z.bytes,
++        entries: st.entries as u64,
++        cache_bytes: st.bytes as u64,
++        ..PassResult::default()
++    }
+ }
+ 
+ #[inline(never)]
+ fn pass_replay(
+-    s: &Setup,
++    reqs: &[Vec<Piece<'_>>],
+     budget: usize,
++    z: PassSize,
+     out: &mut Vec<u32>,
+-    digests: Option<&mut Vec<String>>,
++    mut digests: Option<&mut Vec<String>>,
+ ) -> PassResult {
+     let cache = __bench_segcache_new(budget);
+-    let mut r = PassResult::default();
+-    let mut digests = digests;
+-    for p in &s.prompts {
+-        if !p.cached {
+-            continue;
+-        }
++    let mut tokens = 0u64;
++    for r in reqs {
+         out.clear();
+-        for o in &p.occs {
+-            match *o {
+-                Occ::Token(id) => out.push(id),
+-                Occ::Text { start, end, uniq } => {
+-                    let t = &p.text.as_bytes()[start as usize..end as usize];
+-                    let k = __bench_segcache_fixed_key(t);
+-                    if !__bench_segcache_get(&cache, k, t, out) {
+-                        let ids = s.uniq_ids(uniq);
++        for x in r {
++            match *x {
++                Piece::Token(id) => out.push(id),
++                Piece::Text(t, ids) => {
++                    // A lookup and, on a miss, the insert an encode makes; the
++                    // tokenization the miss would need is a copy of its ids.
++                    let k = __bench_segcache_fixed_key(t.as_bytes());
++                    if !__bench_segcache_get(&cache, k, t.as_bytes(), out) {
+                         out.extend_from_slice(ids);
+-                        __bench_segcache_insert(&cache, k, t, ids);
++                        __bench_segcache_insert(&cache, k, t.as_bytes(), ids);
+                     }
+-                    r.ops += 1;
+-                    r.bytes += t.len() as u64;
+                 }
+             }
+         }
+-        r.tokens += out.len() as u64;
++        tokens += out.len() as u64;
+         if let Some(d) = digests.as_deref_mut() {
+             d.push(hex(&blake2b8(&ids_bytes(out))));
+         }
+     }
+     let st = __bench_segcache_stats(&cache);
+-    (r.hits, r.misses) = (st.hits, st.misses);
+-    r.entries = st.entries as u64;
+-    r.cache_bytes = st.bytes as u64;
+     drop(cache);
+-    r
++    PassResult {
++        ops: z.ops,
++        tokens,
++        bytes: z.bytes,
++        hits: st.hits,
++        misses: st.misses,
++        entries: st.entries as u64,
++        cache_bytes: st.bytes as u64,
++    }
+ }
+ 
+ #[inline(never)]
+-fn pass_split(s: &Setup, tok: &Tokenizer) -> PassResult {
+-    let mut r = PassResult::default();
+-    for p in &s.prompts {
+-        let n = match __bench_identity_segments(tok, &p.text) {
+-            Some(Some(v)) => v.len(),
++fn pass_split(texts: &[&str], tok: &Tokenizer, z: PassSize) -> PassResult {
++    let mut ops = 0u64;
++    for t in texts {
++        ops += match __bench_identity_segments(tok, t) {
++            Some(Some(v)) => v.len() as u64,
+             Some(None) => 1,
+             None => 0,
+         };
+-        r.ops += n as u64;
+-        r.tokens += p.tokens as u64;
+-        r.bytes += p.text.len() as u64;
+     }
+-    r
++    PassResult {
++        ops,
++        tokens: z.tokens,
++        bytes: z.bytes,
++        ..PassResult::default()
++    }
+ }
+ 
+ #[inline(never)]
+ fn pass_hits(
+-    s: &Setup,
+     cache: &BenchSegmentCache,
+-    reqs: &[(u32, Vec<Occ>)],
++    reqs: &[(u32, Vec<Piece<'_>>)],
++    z: PassSize,
+     out: &mut Vec<u32>,
+-    digests: Option<&mut Vec<String>>,
++    mut digests: Option<&mut Vec<String>>,
+ ) -> PassResult {
+     let before = __bench_segcache_stats(cache);
+-    let mut r = PassResult::default();
+-    let mut digests = digests;
+-    for (pi, occs) in reqs {
+-        let p = &s.prompts[*pi as usize];
++    let mut tokens = 0u64;
++    for (_, r) in reqs {
+         out.clear();
+-        for o in occs {
+-            match *o {
+-                Occ::Token(id) => out.push(id),
+-                Occ::Text { start, end, .. } => {
+-                    let t = &p.text[start as usize..end as usize];
++        for x in r {
++            match *x {
++                Piece::Token(id) => out.push(id),
++                Piece::Text(t, _) => {
+                     __bench_segcache_hit(cache, t, out);
+-                    r.ops += 1;
+-                    r.bytes += t.len() as u64;
+                 }
+             }
+         }
+-        r.tokens += out.len() as u64;
++        tokens += out.len() as u64;
+         if let Some(d) = digests.as_deref_mut() {
+             d.push(hex(&blake2b8(&ids_bytes(out))));
+         }
+     }
+     let after = __bench_segcache_stats(cache);
+-    r.hits = after.hits - before.hits;
+-    r.misses = after.misses - before.misses;
+-    r.entries = after.entries as u64;
+-    r.cache_bytes = after.bytes as u64;
+-    r
++    PassResult {
++        ops: z.ops,
++        tokens,
++        bytes: z.bytes,
++        hits: after.hits - before.hits,
++        misses: after.misses - before.misses,
++        entries: after.entries as u64,
++        cache_bytes: after.bytes as u64,
++    }
+ }
+ 
+ fn run_pass(
+     a: &Args,
+-    s: &Setup,
+     tok: &Tokenizer,
+     work: &Work<'_>,
++    z: PassSize,
+     out: &mut Vec<u32>,
+     digests: Option<&mut Vec<String>>,
+ ) -> PassResult {
+     let budget = a.budget_mib << 20;
+     match work {
+-        Work::Insert(w) => pass_insert(w, budget),
+-        Work::Replay => pass_replay(s, budget, out, digests),
+-        Work::Split => pass_split(s, tok),
+-        Work::Hits { cache, reqs } => pass_hits(s, cache, reqs, out, digests),
++        Work::Insert(w) => pass_insert(w, budget, z),
++        Work::Replay(reqs) => pass_replay(reqs, budget, z, out, digests),
++        Work::Split(texts) => pass_split(texts, tok, z),
++        Work::Hits { cache, reqs } => pass_hits(cache, reqs, z, out, digests),
+     }
+ }
+ 
+@@ -812,7 +890,7 @@ fn check_warmup(
+             let full: Vec<usize> = reqs
+                 .iter()
+                 .enumerate()
+-                .filter(|(_, (pi, occs))| occs.len() == s.prompts[*pi as usize].occs.len())
++                .filter(|(_, (pi, kept))| kept.len() == s.prompts[*pi as usize].occs.len())
+                 .map(|(i, _)| i)
+                 .collect();
+             for &i in &full {
+@@ -873,7 +951,7 @@ fn run(a: &Args) -> Result<(), String> {
+     cell.mark("setup", "START").map_err(io)?;
+     let tok = load_tokenizer(&a.tokenizer)?;
+     let s = setup(a, &tok)?;
+-    let (work, work_facts) = prepare(a, &s);
++    let (work, size, work_facts) = prepare(a, &s);
+     // Hashed here, not after the measured passes, so nothing runs between their end
+     // and the drain.
+     let tok_sha = file_sha256(&a.tokenizer).map_err(io)?;
+@@ -885,7 +963,7 @@ fn run(a: &Args) -> Result<(), String> {
+     cell.mark("warmup", "START").map_err(io)?;
+     let mut wd = Vec::new();
+     let tw = mono_ns();
+-    let warm = run_pass(a, &s, &tok, &work, &mut out, Some(&mut wd));
++    let warm = run_pass(a, &tok, &work, size, &mut out, Some(&mut wd));
+     let warm_s = secs(mono_ns() - tw);
+     let warm_check = check_warmup(a, &s, &warm, &wd, &work)?;
+     cell.mark("warmup", "END").map_err(io)?;
+@@ -894,7 +972,7 @@ fn run(a: &Args) -> Result<(), String> {
+         let t0 = mono_ns();
+         let mut n = 0u64;
+         while n < 2 || mono_ns() - t0 < 3_000_000_000 {
+-            run_pass(a, &s, &tok, &work, &mut out, None);
++            run_pass(a, &tok, &work, size, &mut out, None);
+             n += 1;
+         }
+         let per = secs(mono_ns() - t0) / n as f64;
+@@ -934,7 +1012,7 @@ fn run(a: &Args) -> Result<(), String> {
+     let c0 = cpu_ns();
+     for _ in 0..a.iters {
+         let t = mono_ns();
+-        results.push(run_pass(a, &s, &tok, &work, &mut out, None));
++        results.push(run_pass(a, &tok, &work, size, &mut out, None));
+         pass_ns.push(mono_ns() - t);
+     }
+     let c1 = cpu_ns();
+-- 
+2.54.0 (Apple Git-157)
+

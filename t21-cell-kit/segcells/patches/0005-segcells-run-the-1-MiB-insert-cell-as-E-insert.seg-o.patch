@@ -1,0 +1,47 @@
+From 81a59aa2a1f802044276532ce30daa72daf5fcce Mon Sep 17 00:00:00 2001
+From: ly989264 <ly989264@users.noreply.github.com>
+Date: Tue, 10 Nov 2026 11:39:26 +0800
+Subject: [PATCH 5/6] segcells: run the 1 MiB insert cell as E-insert.seg-on1
+
+The two insert budgets are two configs of one cell, E-insert, as the
+cell kit names them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ examples/segcells.rs | 13 ++-----------
+ 1 file changed, 2 insertions(+), 11 deletions(-)
+
+diff --git a/examples/segcells.rs b/examples/segcells.rs
+index db8ea4e..6cb31e9 100644
+--- a/examples/segcells.rs
++++ b/examples/segcells.rs
+@@ -11,7 +11,7 @@
+ //! The cells, and the part each one runs in its measured loop (`list` prints them
+ //! in the cell-list format of the measurement kit's CONTRACT):
+ //!
+-//! - `E-insert.seg-on512`, `E-rotate.seg-on1`: a new cache, then
++//! - `E-insert.seg-on512`, `E-insert.seg-on1`: a new cache, then
+ //!   `SegmentCache::insert` of every distinct segment of the requests in the
+ //!   order they first send it, keys and ids computed beforehand; the cache is
+ //!   freed after each pass. The cache's write path alone: copying text and ids,
+@@ -121,16 +121,7 @@ const CELLS: &[CellSpec] = &[
+         op: Mode::Insert,
+         target: "E",
+         role: "dominant",
+-        configs: &["seg-on512"],
+-    },
+-    CellSpec {
+-        name: "E-rotate",
+-        input: "prod-segments",
+-        pool: "off",
+-        op: Mode::Insert,
+-        target: "E",
+-        role: "dominant",
+-        configs: &["seg-on1"],
++        configs: &["seg-on512", "seg-on1"],
+     },
+     CellSpec {
+         name: "CE-replay",
+-- 
+2.54.0 (Apple Git-157)
+

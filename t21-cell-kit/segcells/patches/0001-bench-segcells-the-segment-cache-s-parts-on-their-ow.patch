@@ -1,0 +1,1424 @@
+From 9b58de1438148b310650e68c04c477dfc8edb87c Mon Sep 17 00:00:00 2001
+From: ly989264 <ly989264@users.noreply.github.com>
+Date: Tue, 10 Nov 2026 10:47:42 +0800
+Subject: [PATCH 1/6] bench: segcells, the segment cache's parts on their own
+ for profiling
+
+A measurement-only program (examples/segcells.rs) and the hooks it needs,
+behind a new `bench-cells` feature that no wheel enables. Each mode runs one
+part of a segment-cache encode in its own process so that a profiler counting
+the whole process counts that part: `insert` (the write path, keys and ids
+computed beforehand), `replay` (lookups and writes in the traffic's
+proportion, without tokenizing), `split` (the added-token split alone) and
+`hits` (the hit path alone, on a filled cache).
+
+The hooks call SegmentCache::{key, get, insert, encode} and
+Tokenizer::identity_segments through function pointers, so each stays a
+frame of its own under the name it has in a wheel. No existing function
+changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Cargo.toml           |    7 +
+ examples/segcells.rs | 1237 ++++++++++++++++++++++++++++++++++++++++++
+ src/lib.rs           |   28 +
+ src/segment_cache.rs |   81 +++
+ 4 files changed, 1353 insertions(+)
+ create mode 100644 examples/segcells.rs
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 824b6fe..e1e00e5 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -24,6 +24,9 @@ default = ["hf-hub"]
+ hf-hub = ["dep:hf-hub", "dep:ureq"]
+ # Internal: per-span encode diagnostics counters (benchmark harness only).
+ diag = []
++# Internal: hooks into the segment cache and the added-token split for
++# examples/segcells.rs (measurement program only, never in a wheel).
++bench-cells = []
+ 
+ [dependencies]
+ daachorse = "1.0.0"
+@@ -81,3 +84,7 @@ required-features = ["hf-hub"]
+ [[example]]
+ name = "simple_bench"
+ required-features = ["hf-hub"]
++
++[[example]]
++name = "segcells"
++required-features = ["bench-cells"]
+diff --git a/examples/segcells.rs b/examples/segcells.rs
+new file mode 100644
+index 0000000..27ded55
+--- /dev/null
++++ b/examples/segcells.rs
+@@ -0,0 +1,1237 @@
++//! Segment cells: parts of a segment-cache encode run on their own, one part per
++//! process, for profilers that count a whole process (top-down, flame graphs).
++//!
++//! ```text
++//! segcells <insert|replay|split|hits> --cell-dir DIR --prompts FILE --tokenizer FILE
++//!          --per-client N --iters K [--budget-mib M]
++//! segcells <mode> --calibrate --prompts FILE --tokenizer FILE --per-client N [--target-s S]
++//! ```
++//!
++//! Every mode first reads the prompts (the first N requests of each client, the
++//! way the Python driver reads them), splits each one at its added tokens with
++//! the tokenizer's own split, and encodes every distinct text segment once, with
++//! the segment cache off. That setup is not measured. The measured loop then
++//! repeats one part, `--iters` passes over the same work:
++//!
++//! - `insert`: a new cache, then `SegmentCache::insert` of every distinct
++//!   segment in the order the requests first send it, keys and ids computed
++//!   beforehand; the cache is dropped after each pass. The cache's write path
++//!   alone: copying text and ids, locking, inserting, dropping generations.
++//! - `replay`: a new cache, then every request in order, each segment looked up
++//!   and, on a miss, inserted with its precomputed ids: the cache's lookups and
++//!   writes in the proportion the traffic gives, without tokenizing.
++//! - `split`: the added-token split of every request, nothing else.
++//! - `hits`: a cache filled with every segment beforehand, then every request in
++//!   order through `SegmentCache::encode`, all hits: the hit path alone, on the
++//!   same requests as the Python driver's hit-path cell.
++//!
++//! No random numbers: `insert` and `replay` key the cache with fixed keys, so a
++//! pass makes the same inserts into the same shards in every process. `hits`
++//! uses the cache's own random keys (the function a wheel runs); its passes see
++//! only hits.
++//!
++//! The process never runs a profiler. It marks its phases on stdout and in
++//! files of the cell directory so that whoever profiles it can attach to the PID
++//! and count exactly the measured passes:
++//!
++//! - `cell.pid` at start;
++//! - `phases.jsonl` and a `PHASE <name> <START|END>` stdout line, for setup,
++//!   warmup, measure and drain, with CLOCK_MONOTONIC and epoch nanoseconds;
++//! - `ready` after warmup; then it waits (sleeping) for a `go` file, at most
++//!   `CELL_GO_WAIT_S` seconds (default 10), and starts by itself after that;
++//! - `measure.json` when the measured passes end;
++//! - drain: it busy-waits `CELL_DRAIN_S` seconds (default 10), then writes
++//!   `exit.json` and exits 0. A run that fails exits non-zero without
++//!   `exit.json`.
++
++use std::{
++    collections::HashMap,
++    fs::{self, File},
++    io::{self, BufRead, BufReader, Read, Write},
++    path::{Path, PathBuf},
++    time::Duration,
++};
++
++use clap::{Parser, ValueEnum};
++use fastokens::{
++    __bench_identity_segments, __bench_segcache_fixed_key, __bench_segcache_get,
++    __bench_segcache_hit, __bench_segcache_insert, __bench_segcache_key, __bench_segcache_new,
++    __bench_segcache_stats, AddedTokenPolicy, BenchSegmentCache, SegmentCacheStats, Tokenizer,
++    TokenizerOptions, added_tokens::Segment,
++};
++use serde_json::{Value, json};
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
++enum Mode {
++    Insert,
++    Replay,
++    Split,
++    Hits,
++}
++
++impl Mode {
++    fn name(self) -> &'static str {
++        match self {
++            Mode::Insert => "insert",
++            Mode::Replay => "replay",
++            Mode::Split => "split",
++            Mode::Hits => "hits",
++        }
++    }
++}
++
++#[derive(Parser, Debug)]
++#[command(about = "One part of a segment-cache encode per process, for whole-process profiling")]
++struct Args {
++    /// Which part to run.
++    #[arg(value_enum)]
++    mode: Mode,
++    /// The cell directory: cell.pid, phases.jsonl, ready, go, measure.json,
++    /// exit.json, ids.digests. Created if missing. Not needed with --calibrate.
++    #[arg(long)]
++    cell_dir: Option<PathBuf>,
++    /// The rendered prompts (seed0.glm-5.2.prompts).
++    #[arg(long)]
++    prompts: PathBuf,
++    /// The model's tokenizer.json.
++    #[arg(long)]
++    tokenizer: PathBuf,
++    /// The first N requests of each client (and the warm-up request before them).
++    #[arg(long)]
++    per_client: usize,
++    /// Measured passes.
++    #[arg(long, default_value_t = 0)]
++    iters: u64,
++    /// Segment cache budget in MiB (insert, replay, hits).
++    #[arg(long, default_value_t = 512)]
++    budget_mib: usize,
++    /// Time passes after setup and warmup, print how many make --target-s
++    /// seconds, and exit. Writes no cell files.
++    #[arg(long)]
++    calibrate: bool,
++    /// The measured window --calibrate aims at, in seconds.
++    #[arg(long, default_value_t = 25.0)]
++    target_s: f64,
++    /// Skip checking, during setup, that every request's ids (its segments'
++    /// ids with the added tokens between) equal a whole encode of it.
++    #[arg(long)]
++    no_verify_full: bool,
++}
++
++// ── clocks ──────────────────────────────────────────────────────────
++
++fn clock_ns(id: libc::clockid_t) -> u64 {
++    let mut ts = libc::timespec {
++        tv_sec: 0,
++        tv_nsec: 0,
++    };
++    // SAFETY: `ts` is a valid timespec to write to.
++    let r = unsafe { libc::clock_gettime(id, &mut ts) };
++    assert_eq!(r, 0, "clock_gettime");
++    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
++}
++
++fn mono_ns() -> u64 {
++    clock_ns(libc::CLOCK_MONOTONIC)
++}
++
++fn epoch_ns() -> u64 {
++    clock_ns(libc::CLOCK_REALTIME)
++}
++
++fn cpu_ns() -> u64 {
++    clock_ns(libc::CLOCK_PROCESS_CPUTIME_ID)
++}
++
++// ── the cell's files ────────────────────────────────────────────────
++
++/// The cell directory and its phase log; with `None` (calibration) nothing is written.
++struct Cell {
++    dir: Option<PathBuf>,
++    phases: Option<File>,
++}
++
++impl Cell {
++    fn start(dir: Option<PathBuf>) -> io::Result<Self> {
++        let Some(dir) = dir else {
++            return Ok(Self {
++                dir: None,
++                phases: None,
++            });
++        };
++        fs::create_dir_all(&dir)?;
++        write_atomic(
++            &dir.join("cell.pid"),
++            format!("{}\n", std::process::id()).as_bytes(),
++        )?;
++        for stale in ["ready", "measure.json", "exit.json", "ids.digests"] {
++            let _ = fs::remove_file(dir.join(stale));
++        }
++        let phases = fs::OpenOptions::new()
++            .create(true)
++            .append(true)
++            .open(dir.join("phases.jsonl"))?;
++        Ok(Self {
++            dir: Some(dir),
++            phases: Some(phases),
++        })
++    }
++
++    fn mark(&mut self, phase: &str, mark: &str) -> io::Result<(u64, u64)> {
++        let (m, e) = (mono_ns(), epoch_ns());
++        if let Some(f) = &mut self.phases {
++            let line = json!({"phase": phase, "mark": mark, "mono_ns": m, "epoch_ns": e,
++                              "pid": std::process::id()});
++            writeln!(f, "{line}")?;
++            f.flush()?;
++        }
++        let mut out = io::stdout().lock();
++        writeln!(out, "PHASE {phase} {mark} mono_ns={m} epoch_ns={e}")?;
++        out.flush()?;
++        Ok((m, e))
++    }
++
++    fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
++        match &self.dir {
++            Some(d) => write_atomic(&d.join(name), bytes),
++            None => Ok(()),
++        }
++    }
++
++    fn path(&self, name: &str) -> Option<PathBuf> {
++        self.dir.as_ref().map(|d| d.join(name))
++    }
++}
++
++/// Write `path` through a temporary file and a rename, so a reader never sees half of it.
++fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
++    let tmp = path.with_extension("tmp");
++    {
++        let mut f = File::create(&tmp)?;
++        f.write_all(bytes)?;
++        f.sync_all()?;
++    }
++    fs::rename(tmp, path)
++}
++
++fn env_secs(name: &str, default: f64) -> f64 {
++    std::env::var(name)
++        .ok()
++        .and_then(|v| v.parse::<f64>().ok())
++        .filter(|v| v.is_finite() && *v >= 0.0)
++        .unwrap_or(default)
++}
++
++// ── the prompts ─────────────────────────────────────────────────────
++
++struct Record {
++    client: i64,
++    key: String,
++    text: String,
++}
++
++/// The records of a rendered-prompts file in file order, stopping as soon as one
++/// client reaches `per_client` (the file is round-robin over the clients, so that
++/// is the first `per_client` of each), the warm-up request (client -1) included:
++/// `records()` of the kit's tok_bench.py.
++fn records(path: &Path, per_client: usize) -> io::Result<Vec<Record>> {
++    let mut f = BufReader::with_capacity(1 << 20, File::open(path)?);
++    let mut seen: HashMap<i64, usize> = HashMap::new();
++    let mut out = Vec::new();
++    let mut head = Vec::new();
++    loop {
++        head.clear();
++        if f.read_until(b'\n', &mut head)? == 0 {
++            return Ok(out);
++        }
++        let bad = || io::Error::new(io::ErrorKind::InvalidData, "bad record header");
++        let s = std::str::from_utf8(&head).map_err(|_| bad())?;
++        let mut w = s.split_ascii_whitespace();
++        let (Some(c), Some(key), Some(n), None) = (w.next(), w.next(), w.next(), w.next()) else {
++            return Err(bad());
++        };
++        let client: i64 = c.parse().map_err(|_| bad())?;
++        let n: usize = n.parse().map_err(|_| bad())?;
++        let i = seen.entry(client).and_modify(|i| *i += 1).or_insert(0);
++        if client >= 0 && *i >= per_client {
++            return Ok(out);
++        }
++        let mut buf = vec![0u8; n];
++        f.read_exact(&mut buf)?;
++        let mut nl = [0u8; 1];
++        f.read_exact(&mut nl)?;
++        let text = String::from_utf8(buf)
++            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "prompt is not UTF-8"))?;
++        out.push(Record {
++            client,
++            key: key.to_string(),
++            text,
++        });
++    }
++}
++
++// ── setup: split, distinct segments, ids ────────────────────────────
++
++#[derive(Clone, Copy)]
++enum Occ {
++    Token(u32),
++    /// A non-empty text segment `start..end` of the prompt; `uniq` indexes `Setup::uniq`.
++    Text {
++        start: u32,
++        end: u32,
++        uniq: u32,
++    },
++}
++
++struct Prompt {
++    key: String,
++    text: String,
++    /// The pieces in order. For a request an encode does not look up in the cache
++    /// (one text segment, no added token), a single `Text`.
++    occs: Vec<Occ>,
++    /// Whether an encode sends its text segments through the segment cache: added
++    /// tokens split it into more than one segment.
++    cached: bool,
++    /// Every split piece `identity_segments` returns, empty text segments included.
++    pieces: usize,
++    tokens: usize,
++}
++
++struct Uniq {
++    prompt: u32,
++    start: u32,
++    end: u32,
++    ids_off: usize,
++    ids_len: usize,
++}
++
++struct Setup {
++    prompts: Vec<Prompt>,
++    uniq: Vec<Uniq>,
++    ids: Vec<u32>,
++    /// Per-request blake2b-8 of the ids (the kit's .digests), in request order.
++    digests: Vec<String>,
++    facts: Value,
++}
++
++impl Setup {
++    fn uniq_text(&self, u: &Uniq) -> &str {
++        &self.prompts[u.prompt as usize].text[u.start as usize..u.end as usize]
++    }
++
++    fn uniq_ids(&self, i: u32) -> &[u32] {
++        let u = &self.uniq[i as usize];
++        &self.ids[u.ids_off..u.ids_off + u.ids_len]
++    }
++
++    /// The ids of one request rebuilt from its pieces.
++    fn prompt_ids(&self, p: &Prompt, out: &mut Vec<u32>) {
++        out.clear();
++        for o in &p.occs {
++            match *o {
++                Occ::Token(id) => out.push(id),
++                Occ::Text { uniq, .. } => out.extend_from_slice(self.uniq_ids(uniq)),
++            }
++        }
++    }
++}
++
++fn load_tokenizer(path: &Path) -> Result<Tokenizer, String> {
++    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
++    let json: Value =
++        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
++    // As the Python Tokenizer.from_file does: the JSON alone, default options.
++    let mut tok = Tokenizer::from_json_with_options(json, TokenizerOptions::default())
++        .map_err(|e| e.to_string())?;
++    // The cells build their own caches; the tokenizer's own (FASTOKENS_SEGMENT_CACHE) stays off.
++    tok.enable_segment_cache(0);
++    Ok(tok)
++}
++
++fn setup(a: &Args, tok: &Tokenizer) -> Result<Setup, String> {
++    let t0 = mono_ns();
++    let recs =
++        records(&a.prompts, a.per_client).map_err(|e| format!("{}: {e}", a.prompts.display()))?;
++    if recs.is_empty() {
++        return Err("no requests read".into());
++    }
++    let t_read = mono_ns();
++    let mut prompts = Vec::with_capacity(recs.len());
++    let mut uniq: Vec<Uniq> = Vec::new();
++    let mut ids: Vec<u32> = Vec::new();
++    let mut index: HashMap<String, u32> = HashMap::new();
++    let mut clients = std::collections::BTreeMap::<i64, usize>::new();
++    for (pi, r) in recs.into_iter().enumerate() {
++        *clients.entry(r.client).or_default() += 1;
++        let segs = match __bench_identity_segments(tok, &r.text) {
++            None => {
++                return Err(format!(
++                    "{}: needs normalization, not the scanner path",
++                    r.key
++                ));
++            }
++            Some(s) => s,
++        };
++        let base = r.text.as_ptr() as usize;
++        let mut occs = Vec::new();
++        let (pieces, cached) = match &segs {
++            None => (1, false),
++            Some(v) => (v.len(), !matches!(v.as_slice(), [Segment::Text(_)])),
++        };
++        match &segs {
++            None => {}
++            Some(v) => {
++                for s in v {
++                    match *s {
++                        Segment::Token(id) => occs.push(Occ::Token(id)),
++                        Segment::Text("") => {}
++                        Segment::Text(t) => {
++                            let start = (t.as_ptr() as usize - base) as u32;
++                            occs.push(Occ::Text {
++                                start,
++                                end: start + t.len() as u32,
++                                uniq: u32::MAX,
++                            });
++                        }
++                    }
++                }
++            }
++        }
++        if segs.is_none() {
++            occs.push(Occ::Text {
++                start: 0,
++                end: r.text.len() as u32,
++                uniq: u32::MAX,
++            });
++        }
++        drop(segs);
++        // Distinct segments, in the order the requests first send them, each
++        // encoded once on its own (the cache's premise: a segment's ids depend on
++        // its text alone).
++        for o in occs.iter_mut() {
++            if let Occ::Text {
++                start,
++                end,
++                uniq: u,
++            } = o
++            {
++                let t = &r.text[*start as usize..*end as usize];
++                *u = match index.get(t) {
++                    Some(&i) => i,
++                    None => {
++                        let seg_ids: Vec<u32> = tok
++                            .encode_unpadded(t, false, AddedTokenPolicy::All)
++                            .map_err(|e| format!("{}: {e}", r.key))?;
++                        let i = uniq.len() as u32;
++                        uniq.push(Uniq {
++                            prompt: pi as u32,
++                            start: *start,
++                            end: *end,
++                            ids_off: ids.len(),
++                            ids_len: seg_ids.len(),
++                        });
++                        ids.extend_from_slice(&seg_ids);
++                        index.insert(t.to_string(), i);
++                        i
++                    }
++                };
++            }
++        }
++        prompts.push(Prompt {
++            key: r.key,
++            text: r.text,
++            occs,
++            cached,
++            pieces,
++            tokens: 0,
++        });
++    }
++    drop(index);
++    let t_split = mono_ns();
++    let mut s = Setup {
++        prompts,
++        uniq,
++        ids,
++        digests: Vec::new(),
++        facts: Value::Null,
++    };
++    // Every request's ids, its digest, and (unless told not to) the check that
++    // they equal a whole encode of the request.
++    let mut buf = Vec::new();
++    let mut digests = Vec::with_capacity(s.prompts.len());
++    let mut tokens = vec![0usize; s.prompts.len()];
++    let mut all = Sha256::new();
++    for (i, p) in s.prompts.iter().enumerate() {
++        s.prompt_ids(p, &mut buf);
++        if !a.no_verify_full {
++            let full: Vec<u32> = tok
++                .encode_unpadded(&p.text, false, AddedTokenPolicy::All)
++                .map_err(|e| format!("{}: {e}", p.key))?;
++            if full != buf {
++                return Err(format!(
++                    "{}: the ids rebuilt from its segments differ from a whole encode ({} vs {} ids)",
++                    p.key,
++                    buf.len(),
++                    full.len()
++                ));
++            }
++        }
++        tokens[i] = buf.len();
++        let d = hex(&blake2b8(&ids_bytes(&buf)));
++        all.update(format!("{}:{}\n", p.key, d).as_bytes());
++        digests.push(d);
++    }
++    for (p, n) in s.prompts.iter_mut().zip(tokens) {
++        p.tokens = n;
++    }
++    let t_ids = mono_ns();
++    let mut seg_sha = Sha256::new();
++    let mut seg_bytes = 0usize;
++    for u in &s.uniq {
++        let t = s.uniq_text(u);
++        seg_sha.update(&(t.len() as u64).to_le_bytes());
++        seg_sha.update(t.as_bytes());
++        seg_bytes += t.len();
++    }
++    let p = &s.prompts;
++    s.facts = json!({
++        "requests": p.len(),
++        "requests_per_client": clients.iter().map(|(c, n)| (c.to_string(), json!(n))).collect::<serde_json::Map<_, _>>(),
++        "requests_cached": p.iter().filter(|p| p.cached).count(),
++        "request_bytes": p.iter().map(|p| p.text.len()).sum::<usize>(),
++        "request_tokens": p.iter().map(|p| p.tokens).sum::<usize>(),
++        "pieces": p.iter().map(|p| p.pieces).sum::<usize>(),
++        "added_tokens": p.iter().map(|p| p.occs.iter().filter(|o| matches!(o, Occ::Token(_))).count()).sum::<usize>(),
++        "text_segments": p.iter().filter(|p| p.cached).map(|p| p.occs.iter().filter(|o| matches!(o, Occ::Text { .. })).count()).sum::<usize>(),
++        "distinct_segments": s.uniq.len(),
++        "distinct_segment_bytes": seg_bytes,
++        "distinct_segment_tokens": s.ids.len(),
++        "distinct_segments_sha256": hex(&seg_sha.finish()),
++        "request_ids_sha256": hex(&all.finish()),
++        "verified_against_whole_encode": !a.no_verify_full,
++        "setup_s": {"read": secs(t_read - t0), "split_and_encode_segments": secs(t_split - t_read),
++                    "request_ids": secs(t_ids - t_split)},
++    });
++    s.digests = digests;
++    Ok(s)
++}
++
++fn ids_bytes(ids: &[u32]) -> Vec<u8> {
++    let mut b = Vec::with_capacity(ids.len() * 4);
++    for id in ids {
++        b.extend_from_slice(&id.to_le_bytes());
++    }
++    b
++}
++
++fn secs(ns: u64) -> f64 {
++    ns as f64 / 1e9
++}
++
++// ── the four parts ──────────────────────────────────────────────────
++
++/// What one pass did, compared across passes.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++struct PassResult {
++    /// Segments handed to the cache (insert), looked up (replay, hits) or split
++    /// pieces (split).
++    ops: u64,
++    /// Token ids the pass wrote: inserted (insert), produced (replay, hits);
++    /// for split, the encode tokens of the requests split.
++    tokens: u64,
++    /// Text bytes the pass went over.
++    bytes: u64,
++    /// Lookups that hit and missed (replay, hits), from the cache's own counters.
++    hits: u64,
++    misses: u64,
++    /// The cache at the end of the pass (insert, replay).
++    entries: u64,
++    cache_bytes: u64,
++}
++
++struct InsertWork<'s> {
++    key: u64,
++    text: &'s [u8],
++    ids: &'s [u32],
++}
++
++/// Work prepared once, outside the measured passes.
++enum Work<'s> {
++    Insert(Vec<InsertWork<'s>>),
++    Replay,
++    Split,
++    Hits {
++        cache: BenchSegmentCache,
++        /// Per cached request: its pieces, without the segments the cache does
++        /// not hold (too large for the budget).
++        reqs: Vec<(u32, Vec<Occ>)>,
++    },
++}
++
++fn prepare<'s>(a: &Args, s: &'s Setup) -> (Work<'s>, Value) {
++    let budget = a.budget_mib << 20;
++    match a.mode {
++        Mode::Insert => {
++            // The distinct segments of the requests that go through the cache, in
++            // first-sent order: what a cold cache inserts, once each.
++            let mut seen = vec![false; s.uniq.len()];
++            let mut work = Vec::new();
++            for p in s.prompts.iter().filter(|p| p.cached) {
++                for o in &p.occs {
++                    if let Occ::Text { uniq, .. } = *o
++                        && !std::mem::replace(&mut seen[uniq as usize], true)
++                    {
++                        let t = s.uniq_text(&s.uniq[uniq as usize]).as_bytes();
++                        work.push(InsertWork {
++                            key: __bench_segcache_fixed_key(t),
++                            text: t,
++                            ids: s.uniq_ids(uniq),
++                        });
++                    }
++                }
++            }
++            let n = work.len();
++            (Work::Insert(work), json!({"inserts_per_pass": n}))
++        }
++        Mode::Replay => (Work::Replay, json!({})),
++        Mode::Split => (Work::Split, json!({})),
++        Mode::Hits => {
++            // Fill a cache the way the traffic does (each segment inserted at its
++            // first miss), then keep only the segments it holds.
++            let cache = __bench_segcache_new(budget);
++            let mut out = Vec::new();
++            for p in s.prompts.iter().filter(|p| p.cached) {
++                for o in &p.occs {
++                    if let Occ::Text { start, end, uniq } = *o {
++                        let t = &p.text[start as usize..end as usize];
++                        if !__bench_segcache_hit(&cache, t, &mut out) {
++                            let k = __bench_segcache_key(&cache, t.as_bytes());
++                            __bench_segcache_insert(&cache, k, t.as_bytes(), s.uniq_ids(uniq));
++                        }
++                        out.clear();
++                    }
++                }
++            }
++            let mut reqs = Vec::new();
++            let (mut dropped, mut dropped_bytes) = (0u64, 0u64);
++            for (pi, p) in s.prompts.iter().enumerate().filter(|(_, p)| p.cached) {
++                let mut occs = Vec::with_capacity(p.occs.len());
++                for o in &p.occs {
++                    match *o {
++                        Occ::Token(_) => occs.push(*o),
++                        Occ::Text { start, end, .. } => {
++                            let t = &p.text[start as usize..end as usize];
++                            out.clear();
++                            if __bench_segcache_hit(&cache, t, &mut out) {
++                                occs.push(*o);
++                            } else {
++                                dropped += 1;
++                                dropped_bytes += t.len() as u64;
++                            }
++                        }
++                    }
++                }
++                reqs.push((pi as u32, occs));
++            }
++            let st = __bench_segcache_stats(&cache);
++            let facts = json!({"filled": stats_json(&st), "segments_not_held": dropped,
++                               "segment_bytes_not_held": dropped_bytes});
++            (Work::Hits { cache, reqs }, facts)
++        }
++    }
++}
++
++fn stats_json(s: &SegmentCacheStats) -> Value {
++    json!({"hits": s.hits, "misses": s.misses, "hit_bytes": s.hit_bytes, "miss_bytes": s.miss_bytes,
++           "entries": s.entries, "bytes": s.bytes, "max_bytes": s.max_bytes})
++}
++
++#[inline(never)]
++fn pass_insert(w: &[InsertWork<'_>], budget: usize) -> PassResult {
++    let cache = __bench_segcache_new(budget);
++    let mut r = PassResult::default();
++    for x in w {
++        __bench_segcache_insert(&cache, x.key, x.text, x.ids);
++        r.ops += 1;
++        r.tokens += x.ids.len() as u64;
++        r.bytes += x.text.len() as u64;
++    }
++    let st = __bench_segcache_stats(&cache);
++    r.entries = st.entries as u64;
++    r.cache_bytes = st.bytes as u64;
++    drop(cache);
++    r
++}
++
++#[inline(never)]
++fn pass_replay(
++    s: &Setup,
++    budget: usize,
++    out: &mut Vec<u32>,
++    digests: Option<&mut Vec<String>>,
++) -> PassResult {
++    let cache = __bench_segcache_new(budget);
++    let mut r = PassResult::default();
++    let mut digests = digests;
++    for p in &s.prompts {
++        if !p.cached {
++            continue;
++        }
++        out.clear();
++        for o in &p.occs {
++            match *o {
++                Occ::Token(id) => out.push(id),
++                Occ::Text { start, end, uniq } => {
++                    let t = &p.text.as_bytes()[start as usize..end as usize];
++                    let k = __bench_segcache_fixed_key(t);
++                    if !__bench_segcache_get(&cache, k, t, out) {
++                        let ids = s.uniq_ids(uniq);
++                        out.extend_from_slice(ids);
++                        __bench_segcache_insert(&cache, k, t, ids);
++                    }
++                    r.ops += 1;
++                    r.bytes += t.len() as u64;
++                }
++            }
++        }
++        r.tokens += out.len() as u64;
++        if let Some(d) = digests.as_deref_mut() {
++            d.push(hex(&blake2b8(&ids_bytes(out))));
++        }
++    }
++    let st = __bench_segcache_stats(&cache);
++    (r.hits, r.misses) = (st.hits, st.misses);
++    r.entries = st.entries as u64;
++    r.cache_bytes = st.bytes as u64;
++    drop(cache);
++    r
++}
++
++#[inline(never)]
++fn pass_split(s: &Setup, tok: &Tokenizer) -> PassResult {
++    let mut r = PassResult::default();
++    for p in &s.prompts {
++        let n = match __bench_identity_segments(tok, &p.text) {
++            Some(Some(v)) => v.len(),
++            Some(None) => 1,
++            None => 0,
++        };
++        r.ops += n as u64;
++        r.tokens += p.tokens as u64;
++        r.bytes += p.text.len() as u64;
++    }
++    r
++}
++
++#[inline(never)]
++fn pass_hits(
++    s: &Setup,
++    cache: &BenchSegmentCache,
++    reqs: &[(u32, Vec<Occ>)],
++    out: &mut Vec<u32>,
++    digests: Option<&mut Vec<String>>,
++) -> PassResult {
++    let before = __bench_segcache_stats(cache);
++    let mut r = PassResult::default();
++    let mut digests = digests;
++    for (pi, occs) in reqs {
++        let p = &s.prompts[*pi as usize];
++        out.clear();
++        for o in occs {
++            match *o {
++                Occ::Token(id) => out.push(id),
++                Occ::Text { start, end, .. } => {
++                    let t = &p.text[start as usize..end as usize];
++                    __bench_segcache_hit(cache, t, out);
++                    r.ops += 1;
++                    r.bytes += t.len() as u64;
++                }
++            }
++        }
++        r.tokens += out.len() as u64;
++        if let Some(d) = digests.as_deref_mut() {
++            d.push(hex(&blake2b8(&ids_bytes(out))));
++        }
++    }
++    let after = __bench_segcache_stats(cache);
++    r.hits = after.hits - before.hits;
++    r.misses = after.misses - before.misses;
++    r.entries = after.entries as u64;
++    r.cache_bytes = after.bytes as u64;
++    r
++}
++
++fn run_pass(
++    a: &Args,
++    s: &Setup,
++    tok: &Tokenizer,
++    work: &Work<'_>,
++    out: &mut Vec<u32>,
++    digests: Option<&mut Vec<String>>,
++) -> PassResult {
++    let budget = a.budget_mib << 20;
++    match work {
++        Work::Insert(w) => pass_insert(w, budget),
++        Work::Replay => pass_replay(s, budget, out, digests),
++        Work::Split => pass_split(s, tok),
++        Work::Hits { cache, reqs } => pass_hits(s, cache, reqs, out, digests),
++    }
++}
++
++/// The warm-up pass's check: what it produced must be what setup computed.
++fn check_warmup(
++    a: &Args,
++    s: &Setup,
++    r: &PassResult,
++    d: &[String],
++    work: &Work<'_>,
++) -> Result<Value, String> {
++    let cached: Vec<&Prompt> = s.prompts.iter().filter(|p| p.cached).collect();
++    let want_d: Vec<&String> = s
++        .prompts
++        .iter()
++        .zip(&s.digests)
++        .filter(|(p, _)| p.cached)
++        .map(|(_, d)| d)
++        .collect();
++    match a.mode {
++        Mode::Replay => {
++            if d.len() != want_d.len() || d.iter().zip(&want_d).any(|(x, y)| x != *y) {
++                return Err("replay: the ids of a request differ from setup's".into());
++            }
++            Ok(json!({"ids_match_setup": true, "requests_checked": d.len()}))
++        }
++        Mode::Hits => {
++            if r.misses != 0 {
++                return Err(format!("hits: {} misses in the warm-up pass", r.misses));
++            }
++            let Work::Hits { reqs, .. } = work else {
++                unreachable!()
++            };
++            // Requests with a segment the cache does not hold give partial ids; compare the others.
++            let full: Vec<usize> = reqs
++                .iter()
++                .enumerate()
++                .filter(|(_, (pi, occs))| occs.len() == s.prompts[*pi as usize].occs.len())
++                .map(|(i, _)| i)
++                .collect();
++            for &i in &full {
++                if d[i] != *want_d[i] {
++                    return Err(format!(
++                        "hits: ids of {} differ from setup's",
++                        cached[i].key
++                    ));
++                }
++            }
++            Ok(
++                json!({"ids_match_setup": true, "requests_checked": full.len(),
++                      "requests_partial": reqs.len() - full.len()}),
++            )
++        }
++        Mode::Split => {
++            let want: usize = s.prompts.iter().map(|p| p.pieces).sum();
++            if r.ops as usize != want {
++                return Err(format!("split: {} pieces, setup had {want}", r.ops));
++            }
++            Ok(json!({"pieces_match_setup": true}))
++        }
++        Mode::Insert => Ok(json!({})),
++    }
++}
++
++// ── main ────────────────────────────────────────────────────────────
++
++fn main() {
++    let a = Args::parse();
++    if let Err(e) = run(&a) {
++        eprintln!("segcells {}: {e}", a.mode.name());
++        std::process::exit(1);
++    }
++}
++
++fn run(a: &Args) -> Result<(), String> {
++    let t_start = mono_ns();
++    let io = |e: io::Error| e.to_string();
++    if a.cell_dir.is_none() && !a.calibrate {
++        return Err("--cell-dir is required (only --calibrate runs without one)".into());
++    }
++    let mut cell = Cell::start(if a.calibrate {
++        None
++    } else {
++        a.cell_dir.clone()
++    })
++    .map_err(io)?;
++    if std::env::var_os("FASTOKENS_INPUT_CACHE").is_some() {
++        return Err("FASTOKENS_INPUT_CACHE is set; the cells run without the input cache".into());
++    }
++    if !a.calibrate && a.iters == 0 {
++        return Err("--iters is required (see --calibrate)".into());
++    }
++    let go_wait_s = env_secs("CELL_GO_WAIT_S", 10.0);
++    let drain_s = env_secs("CELL_DRAIN_S", 10.0);
++
++    cell.mark("setup", "START").map_err(io)?;
++    let tok = load_tokenizer(&a.tokenizer)?;
++    let s = setup(a, &tok)?;
++    let (work, work_facts) = prepare(a, &s);
++    let mut out: Vec<u32> =
++        Vec::with_capacity(s.prompts.iter().map(|p| p.tokens).max().unwrap_or(0));
++    cell.mark("setup", "END").map_err(io)?;
++
++    cell.mark("warmup", "START").map_err(io)?;
++    let mut wd = Vec::new();
++    let tw = mono_ns();
++    let warm = run_pass(a, &s, &tok, &work, &mut out, Some(&mut wd));
++    let warm_s = secs(mono_ns() - tw);
++    let warm_check = check_warmup(a, &s, &warm, &wd, &work)?;
++    cell.mark("warmup", "END").map_err(io)?;
++
++    if a.calibrate {
++        let t0 = mono_ns();
++        let mut n = 0u64;
++        while n < 2 || mono_ns() - t0 < 3_000_000_000 {
++            run_pass(a, &s, &tok, &work, &mut out, None);
++            n += 1;
++        }
++        let per = secs(mono_ns() - t0) / n as f64;
++        let iters = ((a.target_s / per).round() as u64).max(1);
++        let line = json!({"mode": a.mode.name(), "budget_mib": a.budget_mib, "per_client": a.per_client,
++                          "passes_timed": n, "pass_s": per, "warmup_pass_s": warm_s,
++                          "target_s": a.target_s, "iters": iters, "window_s": per * iters as f64,
++                          "setup": s.facts});
++        println!("CALIBRATE {line}");
++        return Ok(());
++    }
++
++    // ids of the requests (what the wheel's .digests holds for the same keys).
++    let mut dig = serde_json::Map::new();
++    for (p, d) in s.prompts.iter().zip(&s.digests) {
++        dig.insert(p.key.clone(), json!(d));
++    }
++    cell.write("ids.digests", Value::Object(dig).to_string().as_bytes())
++        .map_err(io)?;
++    cell.write("ready", format!("{}\n", mono_ns()).as_bytes())
++        .map_err(io)?;
++
++    // Wait (sleeping) for whoever profiles this process to create `go`.
++    let go = cell.path("go").unwrap();
++    let tg = mono_ns();
++    let limit = (go_wait_s * 1e9) as u64;
++    let mut go_seen = go.exists();
++    while !go_seen && mono_ns() - tg < limit {
++        std::thread::sleep(Duration::from_millis(10));
++        go_seen = go.exists();
++    }
++    let go_wait = secs(mono_ns() - tg);
++
++    let mut results = Vec::with_capacity(a.iters as usize);
++    let mut pass_ns = Vec::with_capacity(a.iters as usize);
++    let (m0, e0) = cell.mark("measure", "START").map_err(io)?;
++    let c0 = cpu_ns();
++    for _ in 0..a.iters {
++        let t = mono_ns();
++        results.push(run_pass(a, &s, &tok, &work, &mut out, None));
++        pass_ns.push(mono_ns() - t);
++    }
++    let c1 = cpu_ns();
++    let (m1, e1) = cell.mark("measure", "END").map_err(io)?;
++
++    let same = results.iter().all(|r| *r == results[0]);
++    let first = results[0].clone();
++    let sum = |f: fn(&PassResult) -> u64| results.iter().map(f).sum::<u64>();
++    let mut sorted = pass_ns.clone();
++    sorted.sort_unstable();
++    let measure = json!({
++        "cell_kind": "bin",
++        "program": "segcells",
++        "mode": a.mode.name(),
++        "budget_mib": matches!(a.mode, Mode::Insert | Mode::Replay | Mode::Hits).then_some(a.budget_mib),
++        "per_client": a.per_client,
++        "iters": a.iters,
++        "tokens": sum(|r| r.tokens),
++        "tokens_per_iter": first.tokens,
++        "bytes": sum(|r| r.bytes),
++        "ops": sum(|r| r.ops),
++        "ops_per_iter": first.ops,
++        "window": {"start_mono_ns": m0, "end_mono_ns": m1, "start_epoch_ns": e0, "end_epoch_ns": e1,
++                   "wall_s": secs(m1 - m0), "process_cpu_s": secs(c1 - c0)},
++        "pass_s": {"min": secs(sorted[0]), "median": secs(sorted[sorted.len() / 2]),
++                   "max": secs(*sorted.last().unwrap())},
++        "passes_identical": same,
++        "per_pass": {"hits": first.hits, "misses": first.misses, "entries": first.entries,
++                     "cache_bytes": first.cache_bytes},
++        "warmup": {"pass_s": warm_s, "check": warm_check},
++        "go": {"file_seen": go_seen, "waited_s": go_wait, "limit_s": go_wait_s},
++        "input": {"prompts": a.prompts.display().to_string(), "tokenizer": a.tokenizer.display().to_string(),
++                  "tokenizer_sha256": file_sha256(&a.tokenizer).map_err(io)?, "subset": s.facts,
++                  "work": work_facts},
++        "build": build_facts(),
++        "env": env_facts(),
++        "fanout_threads": fastokens::fanout::threads(),
++        "pid": std::process::id(),
++    });
++    cell.write(
++        "measure.json",
++        serde_json::to_string_pretty(&measure).unwrap().as_bytes(),
++    )
++    .map_err(io)?;
++    if !same {
++        eprintln!(
++            "segcells {}: passes differ (see measure.json)",
++            a.mode.name()
++        );
++    }
++
++    // Keep the PID alive while the profiler wraps up; not part of the measurement.
++    cell.mark("drain", "START").map_err(io)?;
++    let td = mono_ns();
++    let dl = (drain_s * 1e9) as u64;
++    let mut spins = 0u64;
++    while mono_ns() - td < dl {
++        spins = std::hint::black_box(spins + 1);
++    }
++    let drained = secs(mono_ns() - td);
++    cell.mark("drain", "END").map_err(io)?;
++    let exit = json!({"exit_code": 0, "drain_s": drained, "drain_limit_s": drain_s,
++                      "run_wall_s": secs(mono_ns() - t_start), "pid": std::process::id()});
++    cell.write(
++        "exit.json",
++        serde_json::to_string_pretty(&exit).unwrap().as_bytes(),
++    )
++    .map_err(io)?;
++    Ok(())
++}
++
++fn env_facts() -> Value {
++    let mut m = serde_json::Map::new();
++    for (k, v) in std::env::vars() {
++        if k.starts_with("FASTOKENS_")
++            || k.starts_with("CELL_")
++            || k == "RAYON_NUM_THREADS"
++            || k == "LD_PRELOAD"
++        {
++            m.insert(k, json!(v));
++        }
++    }
++    Value::Object(m)
++}
++
++fn build_facts() -> Value {
++    let exe = std::env::current_exe().ok();
++    json!({
++        "commit": option_env!("SEGCELLS_BUILD_COMMIT"),
++        "exe": exe.as_ref().map(|p| p.display().to_string()),
++        "exe_sha256": exe.as_ref().and_then(|p| file_sha256(p).ok()),
++        "fastokens_version": env!("CARGO_PKG_VERSION"),
++        "arch": std::env::consts::ARCH,
++    })
++}
++
++fn file_sha256(path: &Path) -> io::Result<String> {
++    let mut f = File::open(path)?;
++    let mut h = Sha256::new();
++    let mut buf = vec![0u8; 1 << 20];
++    loop {
++        let n = f.read(&mut buf)?;
++        if n == 0 {
++            return Ok(hex(&h.finish()));
++        }
++        h.update(&buf[..n]);
++    }
++}
++
++fn hex(b: &[u8]) -> String {
++    b.iter().map(|x| format!("{x:02x}")).collect()
++}
++
++// ── SHA-256 (FIPS 180-4) ────────────────────────────────────────────
++
++struct Sha256 {
++    h: [u32; 8],
++    buf: [u8; 64],
++    n: usize,
++    len: u64,
++}
++
++const K256: [u32; 64] = [
++    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
++    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
++    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
++    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
++    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
++    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
++    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
++    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
++];
++
++impl Sha256 {
++    fn new() -> Self {
++        Self {
++            h: [
++                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
++                0x5be0cd19,
++            ],
++            buf: [0; 64],
++            n: 0,
++            len: 0,
++        }
++    }
++
++    fn block(h: &mut [u32; 8], b: &[u8]) {
++        let mut w = [0u32; 64];
++        for i in 0..16 {
++            w[i] = u32::from_be_bytes(b[4 * i..4 * i + 4].try_into().unwrap());
++        }
++        for i in 16..64 {
++            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
++            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
++            w[i] = w[i - 16]
++                .wrapping_add(s0)
++                .wrapping_add(w[i - 7])
++                .wrapping_add(s1);
++        }
++        let [mut a, mut bb, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
++        for i in 0..64 {
++            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
++            let ch = (e & f) ^ (!e & g);
++            let t1 = hh
++                .wrapping_add(s1)
++                .wrapping_add(ch)
++                .wrapping_add(K256[i])
++                .wrapping_add(w[i]);
++            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
++            let maj = (a & bb) ^ (a & c) ^ (bb & c);
++            let t2 = s0.wrapping_add(maj);
++            hh = g;
++            g = f;
++            f = e;
++            e = d.wrapping_add(t1);
++            d = c;
++            c = bb;
++            bb = a;
++            a = t1.wrapping_add(t2);
++        }
++        for (x, y) in h.iter_mut().zip([a, bb, c, d, e, f, g, hh]) {
++            *x = x.wrapping_add(y);
++        }
++    }
++
++    fn update(&mut self, mut data: &[u8]) {
++        self.len += data.len() as u64;
++        if self.n > 0 {
++            let take = (64 - self.n).min(data.len());
++            self.buf[self.n..self.n + take].copy_from_slice(&data[..take]);
++            self.n += take;
++            data = &data[take..];
++            if self.n == 64 {
++                let b = self.buf;
++                Self::block(&mut self.h, &b);
++                self.n = 0;
++            }
++        }
++        while data.len() >= 64 {
++            Self::block(&mut self.h, &data[..64]);
++            data = &data[64..];
++        }
++        self.buf[..data.len()].copy_from_slice(data);
++        self.n += data.len();
++    }
++
++    fn finish(mut self) -> [u8; 32] {
++        let bits = self.len.wrapping_mul(8);
++        self.update(&[0x80]);
++        while self.n != 56 {
++            self.update(&[0]);
++        }
++        self.update(&bits.to_be_bytes());
++        let mut out = [0u8; 32];
++        for (i, x) in self.h.iter().enumerate() {
++            out[4 * i..4 * i + 4].copy_from_slice(&x.to_be_bytes());
++        }
++        out
++    }
++}
++
++// ── BLAKE2b with an 8-byte digest (RFC 7693), as hashlib.blake2b(digest_size=8) ──
++
++const B2_IV: [u64; 8] = [
++    0x6a09e667f3bcc908,
++    0xbb67ae8584caa73b,
++    0x3c6ef372fe94f82b,
++    0xa54ff53a5f1d36f1,
++    0x510e527fade682d1,
++    0x9b05688c2b3e6c1f,
++    0x1f83d9abfb41bd6b,
++    0x5be0cd19137e2179,
++];
++
++const B2_SIGMA: [[usize; 16]; 12] = [
++    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
++    [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
++    [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
++    [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
++    [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
++    [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
++    [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
++    [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
++    [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
++    [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
++    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
++    [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
++];
++
++fn b2_compress(h: &mut [u64; 8], block: &[u8; 128], t: u128, last: bool) {
++    let mut m = [0u64; 16];
++    for (i, x) in m.iter_mut().enumerate() {
++        *x = u64::from_le_bytes(block[8 * i..8 * i + 8].try_into().unwrap());
++    }
++    let mut v = [0u64; 16];
++    v[..8].copy_from_slice(h);
++    v[8..].copy_from_slice(&B2_IV);
++    v[12] ^= t as u64;
++    v[13] ^= (t >> 64) as u64;
++    if last {
++        v[14] = !v[14];
++    }
++    fn g(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize, x: u64, y: u64) {
++        v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
++        v[d] = (v[d] ^ v[a]).rotate_right(32);
++        v[c] = v[c].wrapping_add(v[d]);
++        v[b] = (v[b] ^ v[c]).rotate_right(24);
++        v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
++        v[d] = (v[d] ^ v[a]).rotate_right(16);
++        v[c] = v[c].wrapping_add(v[d]);
++        v[b] = (v[b] ^ v[c]).rotate_right(63);
++    }
++    for s in &B2_SIGMA {
++        g(&mut v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
++        g(&mut v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
++        g(&mut v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
++        g(&mut v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
++        g(&mut v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
++        g(&mut v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
++        g(&mut v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
++        g(&mut v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
++    }
++    for i in 0..8 {
++        h[i] ^= v[i] ^ v[i + 8];
++    }
++}
++
++fn blake2b8(data: &[u8]) -> [u8; 8] {
++    const OUT: u64 = 8;
++    let mut h = B2_IV;
++    h[0] ^= 0x0101_0000 ^ OUT;
++    let mut t: u128 = 0;
++    let mut rest = data;
++    while rest.len() > 128 {
++        t += 128;
++        b2_compress(&mut h, rest[..128].try_into().unwrap(), t, false);
++        rest = &rest[128..];
++    }
++    let mut last = [0u8; 128];
++    last[..rest.len()].copy_from_slice(rest);
++    t += rest.len() as u128;
++    b2_compress(&mut h, &last, t, true);
++    h[0].to_le_bytes()
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index fc5b14a..d799e01 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -13,6 +13,34 @@ mod segment_cache;
+ pub mod tiktoken;
+ 
+ pub use self::segment_cache::SegmentCacheStats;
++#[cfg(feature = "bench-cells")]
++#[doc(hidden)]
++pub use self::segment_cache::bench::{
++    __bench_segcache_fixed_key, __bench_segcache_get, __bench_segcache_hit,
++    __bench_segcache_insert, __bench_segcache_key, __bench_segcache_new, __bench_segcache_stats,
++    BenchSegmentCache,
++};
++
++/// Benchmark-only hook for `examples/segcells.rs`: the added-token split of
++/// `input` that the scanner path of an encode makes ([`Tokenizer`]'s
++/// `identity_segments` under [`AddedTokenPolicy::All`], what the Python
++/// `encode` uses), called through a pointer so that it stays a frame of its own
++/// in a profile. `None`: the input must be normalized first; `Some(None)`: the
++/// whole input is one text segment. Built only with the `bench-cells` feature.
++#[cfg(feature = "bench-cells")]
++#[doc(hidden)]
++pub fn __bench_identity_segments<'a>(
++    tok: &Tokenizer,
++    input: &'a str,
++) -> Option<Option<Vec<added_tokens::Segment<'a>>>> {
++    type Split = for<'t, 'i> fn(
++        &'t Tokenizer,
++        &'i str,
++        AddedTokenPolicy,
++    ) -> Option<Option<Vec<added_tokens::Segment<'i>>>>;
++    let f: Split = Tokenizer::identity_segments;
++    std::hint::black_box(f)(tok, input, AddedTokenPolicy::All)
++}
+ 
+ /// Benchmark-only hook: run the hand-written scanner alone (no BPE) over `text`,
+ /// returning the pretoken count. Used to measure pure pre-tokenization throughput
+diff --git a/src/segment_cache.rs b/src/segment_cache.rs
+index bf5155d..db47e62 100644
+--- a/src/segment_cache.rs
++++ b/src/segment_cache.rs
+@@ -482,3 +482,84 @@ mod tests {
+         assert!(!cache.can_cache(512 - ENTRY_OVERHEAD + 1));
+     }
+ }
++
++/// Benchmark-only hooks for `examples/segcells.rs`, which measures the cache's
++/// insert and lookup paths on their own, with every key and every segment's ids
++/// computed before the measured loop. Built only with the `bench-cells`
++/// feature; not part of the public API. Each hook calls the cache's own
++/// function through a pointer, so that the function stays a frame of its own
++/// in a profile, under the name it has in a wheel.
++#[cfg(feature = "bench-cells")]
++pub(crate) mod bench {
++    use super::{SegmentCache, SegmentCacheStats, hash_bytes};
++    use std::{
++        collections::hash_map::DefaultHasher,
++        hash::{BuildHasher, BuildHasherDefault},
++        hint::black_box,
++    };
++
++    /// A segment cache for the hooks below.
++    pub struct BenchSegmentCache(SegmentCache);
++
++    /// A new, empty cache with a budget of `max_bytes`.
++    pub fn __bench_segcache_new(max_bytes: usize) -> BenchSegmentCache {
++        BenchSegmentCache(SegmentCache::new(max_bytes))
++    }
++
++    /// A key for `text` that is the same in every process: [`hash_bytes`]
++    /// through SipHash with fixed keys, the computation [`SegmentCache::key`]
++    /// makes with its random ones. With these keys a run of inserts puts the
++    /// same entries into the same shards every time.
++    pub fn __bench_segcache_fixed_key(text: &[u8]) -> u64 {
++        BuildHasherDefault::<DefaultHasher>::default().hash_one(hash_bytes(text))
++    }
++
++    /// [`SegmentCache::key`] of `text` in this cache.
++    pub fn __bench_segcache_key(c: &BenchSegmentCache, text: &[u8]) -> u64 {
++        let f: fn(&SegmentCache, &[u8]) -> u64 = SegmentCache::key;
++        black_box(f)(&c.0, text)
++    }
++
++    /// [`SegmentCache::get`] of `text` under `key`; on a hit, appends the ids
++    /// to `out` and returns `true`.
++    pub fn __bench_segcache_get(
++        c: &BenchSegmentCache,
++        key: u64,
++        text: &[u8],
++        out: &mut Vec<u32>,
++    ) -> bool {
++        type Get = fn(&SegmentCache, u64, &[u8]) -> Option<std::sync::Arc<[u32]>>;
++        let f: Get = SegmentCache::get;
++        match black_box(f)(&c.0, key, text) {
++            Some(ids) => {
++                out.extend_from_slice(&ids);
++                true
++            }
++            None => false,
++        }
++    }
++
++    /// [`SegmentCache::insert`] of `ids` as the encoding of `text`, under `key`.
++    pub fn __bench_segcache_insert(c: &BenchSegmentCache, key: u64, text: &[u8], ids: &[u32]) {
++        let f: fn(&SegmentCache, u64, &[u8], &[u32]) = SegmentCache::insert;
++        black_box(f)(&c.0, key, text, ids);
++    }
++
++    /// [`SegmentCache::encode`] of `text` into `out` when the segment is
++    /// expected to be cached: a miss tokenizes nothing, inserts nothing and
++    /// returns `false`.
++    pub fn __bench_segcache_hit(c: &BenchSegmentCache, text: &str, out: &mut Vec<u32>) -> bool {
++        fn miss(_: &mut Vec<u32>) -> Result<(), ()> {
++            Err(())
++        }
++        type Tokenize = fn(&mut Vec<u32>) -> Result<(), ()>;
++        let f: fn(&SegmentCache, &str, &mut Vec<u32>, Tokenize) -> Result<(), ()> =
++            SegmentCache::encode;
++        black_box(f)(&c.0, text, out, miss).is_ok()
++    }
++
++    /// The cache's counters and size.
++    pub fn __bench_segcache_stats(c: &BenchSegmentCache) -> SegmentCacheStats {
++        c.0.stats()
++    }
++}
+-- 
+2.54.0 (Apple Git-157)
+

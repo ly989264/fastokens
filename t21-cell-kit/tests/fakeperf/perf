@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""A stand-in for perf, for a dry run of capture_split.sh where perf cannot count
+(an emulated x86_64 container). It runs or waits for the real process, notes its
+thread names, and answers record / script / report / evlist / stat with synthetic,
+x86-flavoured samples over every segment. Nothing it prints is a measurement.
+FAKE_PERF_GP: general-purpose counters to simulate (default 4); cycles and
+instructions use fixed counters, so groups with more other events multiplex.
+"""
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+FIXED = {'cycles', 'instructions', 'ref-cycles', 'cpu-clock', 'task-clock'}
+MOD = '/opt/kit/_native.abi3.so'
+ROOT = ['_start', '__libc_start_main', 'Py_BytesMain', '_PyEval_EvalFrameDefault', '_PyEval_EvalFrameDefault']
+ENTRY = ROOT + ['<_native::PyTokenizer>::__pymethod_encode__', '<fastokens::Tokenizer>::encode_pipeline']
+SC = ENTRY + ['<fastokens::segment_cache::SegmentCache>::encode::<fastokens::Error, <fastokens::Tokenizer>::encode_pipeline::{closure#0}>']
+WORKER = ['clone3', 'start_thread', 'std::sys::pal::unix::thread::Thread::new::thread_start', 'fastokens::fanout::worker']
+MAIN_STACKS = [
+    (ENTRY[:-1] + ['_native::utf8', 'PyUnicode_AsUTF8AndSize', '__memmove_avx_unaligned_erms'], 6),
+    (ENTRY + ['<fastokens::added_tokens::AddedTokens>::split_with_opt', '<fastokens::added_tokens::AddedTokens>::candidates'], 4),
+    (SC + ['<fastokens::segment_cache::SegmentCache>::key', '<std::hash::random::RandomState as core::hash::BuildHasher>::hash_one'], 5),
+    (SC + ['<fastokens::segment_cache::SegmentCache>::get', '__memcmp_avx2_movbe'], 3),
+    (SC + ['__memmove_avx_unaligned_erms'], 1),
+    (SC + ['<fastokens::Tokenizer>::scan_text_segment', '<fastokens::models::Model>::tokenize_scanned_segment',
+           'fastokens::models::bpe::merge_all_raw_into'], 8),
+    (SC + ['<fastokens::segment_cache::SegmentCache>::insert', '<fastokens::segment_cache::Shard>::insert_young', 'malloc'], 1),
+    (ROOT + ['<_native::PyTokenizer>::__pymethod_encode__', '<_native::PyTokenizer>::single_encoding', '_native::prebuild_lists',
+             '_native::fill_lists_parallel', 'fastokens::fanout::for_each::<x>', 'fastokens::fanout::run_tasks',
+             'fastokens::fanout::map::<x, _native::fill_lists_parallel::{closure#0}>::{closure#1}'], 4),
+    (ENTRY + ['<fastokens::added_tokens::AddedTokens>::split_with_opt', 'fastokens::fanout::map::<x, y>', 'std::thread::yield_now', 'sched_yield'], 2),
+    (ROOT + ['_PyEval_EvalFrameDefault', '_blake2_blake2b_update', 'blake2b_compress'], 20),
+    (ROOT + ['<_native::PyEncoding>::__pymethod_get_py_ids__', '_native::u32_list', 'PyLong_FromUnsignedLong'], 10),
+    (['[unknown]', '[unknown]'], 2),
+]
+WORKER_STACKS = [
+    (WORKER + ['fastokens::fanout::run_tasks', 'fastokens::fanout::map::<x, _native::fill_lists_parallel::{closure#0}>::{closure#1}'], 5),
+    (WORKER + ['core::hint::spin_loop', 'core::core_arch::x86::sse2::_mm_pause'], 3),
+    (WORKER + ['fastokens::fanout::run_tasks', 'fastokens::fanout::map::<x, fastokens::pre_tokenized::tokenize_scanned<y>::{closure#0}>::{closure#1}',
+               '<fastokens::models::Model>::tokenize_scanned_segment'], 1),
+]
+RATIO = {'instructions': 2.0, 'cycle_activity.stalls_total': 0.4, 'branch-misses': 0.002,
+         'L1-dcache-load-misses': 0.02, 'LLC-load-misses': 0.001}
+
+
+def opts(argv, flags_with_value):
+    o, rest, i = {}, [], 0
+    while i < len(argv):
+        a = argv[i]
+        if a == '--':
+            rest = argv[i + 1:]
+            break
+        if a in flags_with_value:
+            o[a] = argv[i + 1]
+            i += 2
+            continue
+        if a.startswith('-') and '=' in a:
+            k, v = a.split('=', 1)
+            o[k] = v
+        elif a.startswith('-'):
+            o[a] = True
+        i += 1
+    return o, rest
+
+
+def threads(pid):
+    names = set()
+    try:
+        for t in os.listdir('/proc/{}/task'.format(pid)):
+            try:
+                names.add(open('/proc/{}/task/{}/comm'.format(pid, t)).read().strip())
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return names
+
+
+def record(argv):
+    o, cmd = opts(argv, {'-e', '-F', '--call-graph', '-p', '-o', '-m'})
+    events = o.get('-e', 'cycles').split(',')
+    out = o.get('-o', 'perf.data')
+    comms, main = set(), 'python3'
+    stop = {'now': False}
+    signal.signal(signal.SIGINT, lambda *_: stop.update(now=True))
+    if '-p' in o:
+        pid = o['-p']
+        main = open('/proc/{}/comm'.format(pid)).read().strip()
+        while os.path.exists('/proc/{}'.format(pid)) and not stop['now']:
+            comms |= threads(pid)
+            time.sleep(0.2)
+    elif cmd:
+        main = os.path.basename(cmd[0])[:15]
+        subprocess.run(cmd)
+    workers = sorted(c for c in comms if c.startswith('fastokens-'))
+    n = 100 * len(events) * (1 + len(workers))
+    json.dump(dict(events=events, main=main, workers=workers, samples=n), open(out, 'w'))
+    sys.stderr.write('[ perf record: Woken up 1 times to write data ]\n'
+                     '[ perf record: Captured and wrote 0.010 MB {} ({} samples) ]\n'.format(out, n))
+
+
+def samples(d):
+    """[(comm, tid, event, period, frames root->leaf)]"""
+    res = []
+    for ev in d['events']:
+        base = ev.split('/')[-2] if ev.endswith('/') else ev
+        scale = RATIO.get(base, 1.0)
+        for k, (st, w) in enumerate(MAIN_STACKS):
+            res.append((d['main'], 1000, ev, max(1, int(6000000 * w * scale)), st))
+        for i, wname in enumerate(d['workers']):
+            for st, w in WORKER_STACKS:
+                res.append((wname, 1001 + i, ev, max(1, int(6000000 * w * scale / 4)), st))
+    return res
+
+
+def script(argv):
+    o, _ = opts(argv, {'-i', '-F'})
+    d = json.load(open(o.get('-i', 'perf.data')))
+    fields = o.get('-F')
+    for comm, tid, ev, period, st in samples(d):
+        if o.get('-G'):
+            if fields == 'event':
+                print('{}: '.format(ev))
+            else:
+                print('{} {} {} {}: '.format(comm, tid, period, ev))
+            continue
+        print('{} {} [000] 100.000001: {:>12} {}: '.format(comm, tid, period, ev))
+        for k, f in enumerate(reversed(st)):
+            print('\t    {:x} {}+0x10 ({})'.format(0x7f0000001000 + k * 16, f, MOD))
+        print()
+
+
+def report(argv):
+    o, _ = opts(argv, {'-i', '--sort', '--call-graph'})
+    d = json.load(open(o.get('-i', 'perf.data')))
+    print('# Total Lost Samples: 0\n#')
+    for ev in d['events']:
+        print("# Samples: {} of event '{}'".format(d['samples'], ev))
+    print('    10.00%  python3  _native.abi3.so  [.] <fastokens::segment_cache::SegmentCache>::get')
+
+
+def evlist(argv):
+    o, _ = opts(argv, {'-i'})
+    print('\n'.join(json.load(open(o.get('-i', 'perf.data')))['events']))
+
+
+def stat(argv):
+    o, cmd = opts(argv, {'-e', '-o', '-x'})
+    events = o.get('-e', 'cycles').split(',')
+    if cmd:
+        subprocess.run(cmd, stdout=subprocess.DEVNULL)
+    gp = int(os.environ.get('FAKE_PERF_GP', '4'))
+    other = [e for e in events if e.split('/')[-2 if e.endswith('/') else -1] not in FIXED]
+    pct = 100.0 if len(other) <= gp else 100.0 * gp / len(other)
+    lines = []
+    for e in events:
+        fixed = e.split('/')[-2 if e.endswith('/') else -1] in FIXED
+        lines.append('{},,{},300000000,{:.2f},,'.format(123456789, e, 100.0 if fixed else pct))
+    with open(o['-o'], 'w') as f:
+        f.write('# started on fake\n\n' + '\n'.join(lines) + '\n')
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.exit('usage: perf record|script|report|evlist|stat ...')
+    if sys.argv[1] in ('--version', 'version'):
+        print('perf version fake (dry run)')
+        return
+    {'record': record, 'script': script, 'report': report, 'evlist': evlist, 'stat': stat}[sys.argv[1]](sys.argv[2:])
+
+
+if __name__ == '__main__':
+    main()

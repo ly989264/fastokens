@@ -1,0 +1,3 @@
+id	type	args	cell	config	input	pool	spin_us	op	target	role
+E-insert.seg-on1	bin	-	E-insert	seg-on1	prod-segments	off		insert	E	dominant
+CE-replay.seg-on512	bin	-	CE-replay	seg-on512	prod	off		replay	CE	mixed

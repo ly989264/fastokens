@@ -1,0 +1,41 @@
+From fa753708407b1b60d3547be49a92531883f28aec Mon Sep 17 00:00:00 2001
+From: ly989264 <ly989264@users.noreply.github.com>
+Date: Tue, 10 Nov 2026 10:50:21 +0800
+Subject: [PATCH 2/6] segcells: hash the tokenizer and the program during
+ setup, not after the measured passes
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ examples/segcells.rs | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/examples/segcells.rs b/examples/segcells.rs
+index 27ded55..1201f1e 100644
+--- a/examples/segcells.rs
++++ b/examples/segcells.rs
+@@ -874,6 +874,10 @@ fn run(a: &Args) -> Result<(), String> {
+     let tok = load_tokenizer(&a.tokenizer)?;
+     let s = setup(a, &tok)?;
+     let (work, work_facts) = prepare(a, &s);
++    // Hashed here, not after the measured passes, so nothing runs between their end
++    // and the drain.
++    let tok_sha = file_sha256(&a.tokenizer).map_err(io)?;
++    let build = build_facts();
+     let mut out: Vec<u32> =
+         Vec::with_capacity(s.prompts.iter().map(|p| p.tokens).max().unwrap_or(0));
+     cell.mark("setup", "END").map_err(io)?;
+@@ -963,9 +967,9 @@ fn run(a: &Args) -> Result<(), String> {
+         "warmup": {"pass_s": warm_s, "check": warm_check},
+         "go": {"file_seen": go_seen, "waited_s": go_wait, "limit_s": go_wait_s},
+         "input": {"prompts": a.prompts.display().to_string(), "tokenizer": a.tokenizer.display().to_string(),
+-                  "tokenizer_sha256": file_sha256(&a.tokenizer).map_err(io)?, "subset": s.facts,
++                  "tokenizer_sha256": tok_sha, "subset": s.facts,
+                   "work": work_facts},
+-        "build": build_facts(),
++        "build": build,
+         "env": env_facts(),
+         "fanout_threads": fastokens::fanout::threads(),
+         "pid": std::process::id(),
+-- 
+2.54.0 (Apple Git-157)
+

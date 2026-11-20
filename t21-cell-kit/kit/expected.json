@@ -1,0 +1,54 @@
+{
+ "format": "fastokens-cell-expected",
+ "version": 1,
+ "note": "input sha256, first-pass digest and tokens per iteration of every cell input; the same for every build, cache setting, Python version and machine",
+ "inputs": {
+  "short": {
+   "input_sha256": "fc2bd99804fb748ce612c64b68da8367c448d7d40938c70b97e2cf8e3b3ee01b",
+   "ids_digest": "b063ea110154ac700b257eeb666e7755",
+   "tokens_per_iteration": 33626
+  },
+  "dense": {
+   "input_sha256": "945c808faa1b14587a9a195a40c9ece18879e088822fa698aa2db748f65321e4",
+   "ids_digest": "7c64904458f7c920a7e41c4ccd1d7cba",
+   "tokens_per_iteration": 130371
+  },
+  "long": {
+   "input_sha256": "39ee43481153813050e62adf093e88c42171627197a458e470d7c89ea033f48c",
+   "ids_digest": "fcd8ef1e783c26dd9655e68d7235910b",
+   "tokens_per_iteration": 1274452
+  },
+  "prod": {
+   "input_sha256": "47d39237a8afae19af61b97b5e820885db4ab9a89840621fc8e53e9ffa03a40f",
+   "ids_digest": "2963ad0289ff546fcd6404d55c0d2423",
+   "tokens_per_iteration": 71349531
+  },
+  "lists": {
+   "input_sha256": "c96cbb9c02de4ea6ccbdf4d562f981bf07f24874403e1d0913ffb1e20b3bb8e2",
+   "ids_digest": "5f6e7b89de3ea70d489d3e54847663f8",
+   "tokens_per_iteration": 1222033
+  },
+  "batch": {
+   "input_sha256": "e7e6aa4bf1211effa93870c4642509e4f96263ab2dffbc13ca94c2d98effe47a",
+   "ids_digest": "12f908af87cdf04bfd18d0c5825a919a",
+   "tokens_per_iteration": 48190
+  },
+  "empty": {
+   "input_sha256": "22fead0da04841f9c0db2e66c1d3644a65a4e6c8576d22ad0b6945ddc2d537d6",
+   "ids_digest": "d7c17c32edb4baa94b1cc8175c90810e",
+   "tokens_per_iteration": 0
+  },
+  "prod-utf8": {
+   "input_sha256": "47d39237a8afae19af61b97b5e820885db4ab9a89840621fc8e53e9ffa03a40f",
+   "ids_digest": "1e7ebc5708e26e7bb2650bfb93659307",
+   "tokens_per_iteration": 71349531,
+   "note": "A-utf8: digest over the UTF-8 bytes of every prompt; the token count is prod's"
+  },
+  "prod-segments": {
+   "input_sha256": "84672e89418487d4cd69b554a3265037b8308cc1d9754c79dcb4a7c6b56db59e",
+   "ids_digest": "287d1d99b84f37dd9305c95ebe2a073f",
+   "tokens_per_iteration": 2242869,
+   "note": "bin cells E-insert: the distinct text segments of prod, in first-sent order (README_segcells)"
+  }
+ }
+}

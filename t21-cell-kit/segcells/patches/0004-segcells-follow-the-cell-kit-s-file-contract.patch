@@ -1,0 +1,1989 @@
+From d8f3247494f25ba6d23a8616ac6522f666c7935f Mon Sep 17 00:00:00 2001
+From: ly989264 <ly989264@users.noreply.github.com>
+Date: Tue, 10 Nov 2026 11:13:22 +0800
+Subject: [PATCH 4/6] segcells: follow the cell kit's file contract
+
+Subcommands list, run and calibrate with the kit's arguments; the cells
+(E-insert, E-rotate, CE-replay, B-split, C-hits) and their configs are a
+table in the program, as in the Python driver. The real-traffic subset is
+each client's first 64 requests without the warm-up request; input.sha256
+and the first pass's ids digest (BLAKE2b-128) are computed the contract's
+way. measure.json, exit.json, calibrate.json, ready, the PHASE, READY and GO
+lines carry the contract's fields. The FASTOKENS_* variables a caller
+exported are replaced (the pool is always off) and recorded. The insert and
+replay passes build the next pass's cache before freeing the current one.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ examples/segcells.rs | 1515 ++++++++++++++++++++++++++----------------
+ 1 file changed, 960 insertions(+), 555 deletions(-)
+
+diff --git a/examples/segcells.rs b/examples/segcells.rs
+index 724fd5a..db8ea4e 100644
+--- a/examples/segcells.rs
++++ b/examples/segcells.rs
+@@ -2,66 +2,84 @@
+ //! process, for profilers that count a whole process (top-down, flame graphs).
+ //!
+ //! ```text
+-//! segcells <insert|replay|split|hits> --cell-dir DIR --prompts FILE --tokenizer FILE
+-//!          --per-client N --iters K [--budget-mib M]
+-//! segcells <mode> --calibrate --prompts FILE --tokenizer FILE --per-client N [--target-s S]
++//! segcells list
++//! segcells run       --cell C --config K --dir D --kit-tok DIR --tokenizer FILE
++//!                    [--expected FILE] --iterations N [--pass-label L]
++//! segcells calibrate --cell C --config K --dir D --kit-tok DIR --tokenizer FILE [--expected FILE]
+ //! ```
+ //!
+-//! Every mode first reads the prompts (the first N requests of each client, the
+-//! way the Python driver reads them), splits each one at its added tokens with
+-//! the tokenizer's own split, and encodes every distinct text segment once, with
+-//! the segment cache off. That setup is not measured. The measured loop then
+-//! repeats one part, `--iters` passes over the same work:
++//! The cells, and the part each one runs in its measured loop (`list` prints them
++//! in the cell-list format of the measurement kit's CONTRACT):
+ //!
+-//! - `insert`: a new cache, then `SegmentCache::insert` of every distinct
+-//!   segment in the order the requests first send it, keys and ids computed
+-//!   beforehand; the cache is dropped after each pass. The cache's write path
+-//!   alone: copying text and ids, locking, inserting, dropping generations.
+-//! - `replay`: a new cache, then every request in order, each segment looked up
+-//!   and, on a miss, inserted with its precomputed ids: the cache's lookups and
+-//!   writes in the proportion the traffic gives, without tokenizing.
+-//! - `split`: the added-token split of every request, nothing else.
+-//! - `hits`: a cache filled with every segment beforehand, then every request in
+-//!   order through `SegmentCache::encode`, all hits: the hit path alone, on the
+-//!   same requests as the Python driver's hit-path cell.
++//! - `E-insert.seg-on512`, `E-rotate.seg-on1`: a new cache, then
++//!   `SegmentCache::insert` of every distinct segment of the requests in the
++//!   order they first send it, keys and ids computed beforehand; the cache is
++//!   freed after each pass. The cache's write path alone: copying text and ids,
++//!   locking, inserting, and at 1 MiB turning generations old and dropping them.
++//! - `CE-replay.seg-on512`: a new cache, then every request in order, each
++//!   segment looked up and, on a miss, inserted with its precomputed ids: lookups
++//!   and writes in the proportion the traffic gives, without tokenizing.
++//! - `B-split.seg-off`: the added-token split of every request, nothing else.
++//! - `C-hits.seg-on512`: a cache filled with every segment beforehand, then every
++//!   request in order through `SegmentCache::encode`, all hits: the hit path
++//!   alone, on the requests the Python driver's `C-prod` cell encodes.
++//!
++//! Setup, not measured: read the requests (each client's first 64 of the rendered
++//! prompts, without the warm-up request), split each at its added tokens with the
++//! tokenizer's own split, encode every distinct text segment once with the
++//! segment cache off, and check that every request's ids rebuilt from its
++//! segments equal a whole encode of it.
+ //!
+ //! No random numbers: `insert` and `replay` key the cache with fixed keys, so a
+ //! pass makes the same inserts into the same shards in every process. `hits`
+ //! uses the cache's own random keys (the function a wheel runs); its passes see
+ //! only hits.
+ //!
+-//! The process never runs a profiler. It marks its phases on stdout and in
+-//! files of the cell directory so that whoever profiles it can attach to the PID
+-//! and count exactly the measured passes:
+-//!
+-//! - `cell.pid` at start;
+-//! - `phases.jsonl` and a `PHASE <name> <START|END>` stdout line, for setup,
+-//!   warmup, measure and drain, with CLOCK_MONOTONIC and epoch nanoseconds;
+-//! - `ready` after warmup; then it waits (sleeping) for a `go` file, at most
+-//!   `CELL_GO_WAIT_S` seconds (default 10), and starts by itself after that;
+-//! - `measure.json` when the measured passes end;
+-//! - drain: it busy-waits `CELL_DRAIN_S` seconds (default 10), then writes
+-//!   `exit.json` and exits 0. A run that fails exits non-zero without
+-//!   `exit.json`.
++//! The process never runs a profiler. It follows the kit's file contract so that
++//! whoever profiles it can attach to its PID and count exactly the measured
++//! passes: `cell.pid` first; `phases.jsonl` and `PHASE` lines on stdout for
++//! setup, warmup, measure and drain; `ready`, then a sleeping wait for `go` (at
++//! most `CELL_GO_WAIT_S` seconds, default 10); `measure.json` at the end of the
++//! measured passes; a busy-wait of `CELL_DRAIN_S` seconds (default 10); then
++//! `exit.json` and exit code 0. A run that fails exits non-zero without
++//! `exit.json`. Every setting comes from the command line: the process replaces
++//! the `FASTOKENS_*` variables the caller exported (recorded in `measure.json`).
+ 
+ use std::{
+-    collections::HashMap,
++    collections::{BTreeMap, HashMap},
+     fs::{self, File},
+     io::{self, BufRead, BufReader, Read, Write},
+     path::{Path, PathBuf},
+     time::Duration,
+ };
+ 
+-use clap::{Parser, ValueEnum};
++use clap::{Args, Parser, Subcommand};
+ use fastokens::{
+     __bench_identity_segments, __bench_segcache_fixed_key, __bench_segcache_get,
+     __bench_segcache_hit, __bench_segcache_insert, __bench_segcache_key, __bench_segcache_new,
+     __bench_segcache_stats, AddedTokenPolicy, BenchSegmentCache, SegmentCacheStats, Tokenizer,
+     TokenizerOptions, added_tokens::Segment,
+ };
+-use serde_json::{Value, json};
++use serde_json::{Map, Value, json};
++
++const FORMAT_VERSION: u64 = 1;
++const TOKENIZER_SHA256: &str = "19e773648cb4e65de8660ea6365e10acca112d42a854923df93db4a6f333a82d";
++/// Under kit-tok/, made and checked by its gen_workload.sh.
++const PROMPTS: &str = "workload/seed0.glm-5.2.prompts";
++/// The real-traffic subset: each client's first 64 requests.
++const PROD_PER_CLIENT: usize = 64;
++const CALIBRATE_S: f64 = 3.0;
++const FASTOKENS_VARS: [&str; 4] = [
++    "FASTOKENS_SEGMENT_CACHE",
++    "FASTOKENS_BPE_THREADS",
++    "FASTOKENS_SPIN_US",
++    "FASTOKENS_INPUT_CACHE",
++];
++const LIST_COLUMNS: [&str; 11] = [
++    "id", "type", "args", "cell", "config", "input", "pool", "spin_us", "op", "target", "role",
++];
+ 
+-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ enum Mode {
+     Insert,
+     Replay,
+@@ -80,45 +98,121 @@ impl Mode {
+     }
+ }
+ 
++/// One cell: what it measures and the configs it runs in (a config names the
++/// segment cache budget, `seg-on<MiB>`, or `seg-off` for none).
++struct CellSpec {
++    name: &'static str,
++    /// The input: `prod` (the requests) or `prod-segments` (their distinct text
++    /// segments).
++    input: &'static str,
++    /// The thread pool: always off (`FASTOKENS_BPE_THREADS=1`).
++    pool: &'static str,
++    op: Mode,
++    target: &'static str,
++    role: &'static str,
++    configs: &'static [&'static str],
++}
++
++const CELLS: &[CellSpec] = &[
++    CellSpec {
++        name: "E-insert",
++        input: "prod-segments",
++        pool: "off",
++        op: Mode::Insert,
++        target: "E",
++        role: "dominant",
++        configs: &["seg-on512"],
++    },
++    CellSpec {
++        name: "E-rotate",
++        input: "prod-segments",
++        pool: "off",
++        op: Mode::Insert,
++        target: "E",
++        role: "dominant",
++        configs: &["seg-on1"],
++    },
++    CellSpec {
++        name: "CE-replay",
++        input: "prod",
++        pool: "off",
++        op: Mode::Replay,
++        target: "CE",
++        role: "mixed",
++        configs: &["seg-on512"],
++    },
++    CellSpec {
++        name: "B-split",
++        input: "prod",
++        pool: "off",
++        op: Mode::Split,
++        target: "B",
++        role: "dominant",
++        configs: &["seg-off"],
++    },
++    CellSpec {
++        name: "C-hits",
++        input: "prod",
++        pool: "off",
++        op: Mode::Hits,
++        target: "C",
++        role: "dominant",
++        configs: &["seg-on512"],
++    },
++];
++
+ #[derive(Parser, Debug)]
+ #[command(about = "One part of a segment-cache encode per process, for whole-process profiling")]
+-struct Args {
+-    /// Which part to run.
+-    #[arg(value_enum)]
+-    mode: Mode,
+-    /// The cell directory: cell.pid, phases.jsonl, ready, go, measure.json,
+-    /// exit.json, ids.digests. Created if missing. Not needed with --calibrate.
++struct Cli {
++    #[command(subcommand)]
++    cmd: Cmd,
++}
++
++#[derive(Subcommand, Debug)]
++enum Cmd {
++    /// The cell list, one line per (cell, config), tab-separated with a header.
++    List,
++    /// One measured run under the file contract.
++    Run(RunArgs),
++    /// Time a few iterations after the warm-up and write calibrate.json.
++    Calibrate(CommonArgs),
++}
++
++#[derive(Args, Debug)]
++struct CommonArgs {
++    #[arg(long)]
++    cell: String,
+     #[arg(long)]
+-    cell_dir: Option<PathBuf>,
+-    /// The rendered prompts (seed0.glm-5.2.prompts).
++    config: String,
++    /// A new directory for this one run (one with a cell.pid is refused).
+     #[arg(long)]
+-    prompts: PathBuf,
+-    /// The model's tokenizer.json.
++    dir: PathBuf,
++    /// The full kit's kit-tok directory, after its gen_workload.sh.
++    #[arg(long)]
++    kit_tok: PathBuf,
++    /// GLM-5.2's tokenizer.json.
+     #[arg(long)]
+     tokenizer: PathBuf,
+-    /// The first N requests of each client (and the warm-up request before them).
++    /// Input sha256 and ids digests to check after the warm-up.
+     #[arg(long)]
++    expected: Option<PathBuf>,
++    /// Requests per client (testing only; the cells use 64).
++    #[arg(long, hide = true, default_value_t = PROD_PER_CLIENT)]
+     per_client: usize,
+-    /// Measured passes.
+-    #[arg(long, default_value_t = 0)]
+-    iters: u64,
+-    /// Segment cache budget in MiB (insert, replay, hits).
+-    #[arg(long, default_value_t = 512)]
+-    budget_mib: usize,
+-    /// Time passes after setup and warmup, print how many make --target-s
+-    /// seconds, and exit. Writes no cell files.
+-    #[arg(long)]
+-    calibrate: bool,
+-    /// The measured window --calibrate aims at, in seconds.
+-    #[arg(long, default_value_t = 25.0)]
+-    target_s: f64,
+-    /// Skip checking, during setup, that every request's ids (its segments'
+-    /// ids with the added tokens between) equal a whole encode of it.
++}
++
++#[derive(Args, Debug)]
++struct RunArgs {
++    #[command(flatten)]
++    c: CommonArgs,
++    /// Passes over the input in the measured window.
+     #[arg(long)]
+-    no_verify_full: bool,
++    iterations: u64,
++    #[arg(long, default_value = "pass1")]
++    pass_label: String,
+ }
+ 
+-// ── clocks ──────────────────────────────────────────────────────────
++// ── clocks and process facts ────────────────────────────────────────
+ 
+ fn clock_ns(id: libc::clockid_t) -> u64 {
+     let mut ts = libc::timespec {
+@@ -139,73 +233,130 @@ fn epoch_ns() -> u64 {
+     clock_ns(libc::CLOCK_REALTIME)
+ }
+ 
+-fn cpu_ns() -> u64 {
+-    clock_ns(libc::CLOCK_PROCESS_CPUTIME_ID)
++#[derive(Clone, Copy, Default)]
++struct Usage {
++    minflt: i64,
++    majflt: i64,
++    nvcsw: i64,
++    nivcsw: i64,
+ }
+ 
+-// ── the cell's files ────────────────────────────────────────────────
+-
+-/// The cell directory and its phase log; with `None` (calibration) nothing is written.
+-struct Cell {
+-    dir: Option<PathBuf>,
+-    phases: Option<File>,
++fn rusage() -> Usage {
++    // SAFETY: an all-zero rusage is valid, and getrusage writes a whole one.
++    let mut r: libc::rusage = unsafe { std::mem::zeroed() };
++    // SAFETY: `r` is a valid rusage to write to.
++    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut r) };
++    Usage {
++        minflt: r.ru_minflt as i64,
++        majflt: r.ru_majflt as i64,
++        nvcsw: r.ru_nvcsw as i64,
++        nivcsw: r.ru_nivcsw as i64,
++    }
+ }
+ 
+-impl Cell {
+-    fn start(dir: Option<PathBuf>) -> io::Result<Self> {
+-        let Some(dir) = dir else {
+-            return Ok(Self {
+-                dir: None,
+-                phases: None,
+-            });
+-        };
+-        fs::create_dir_all(&dir)?;
+-        write_atomic(
+-            &dir.join("cell.pid"),
+-            format!("{}\n", std::process::id()).as_bytes(),
+-        )?;
+-        for stale in ["ready", "measure.json", "exit.json", "ids.digests"] {
+-            let _ = fs::remove_file(dir.join(stale));
+-        }
+-        let phases = fs::OpenOptions::new()
+-            .create(true)
+-            .append(true)
+-            .open(dir.join("phases.jsonl"))?;
+-        Ok(Self {
+-            dir: Some(dir),
+-            phases: Some(phases),
++fn thread_names() -> Option<Vec<String>> {
++    let mut tids: Vec<String> = fs::read_dir("/proc/self/task")
++        .ok()?
++        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
++        .collect();
++    tids.sort();
++    tids.iter()
++        .map(|t| {
++            fs::read_to_string(format!("/proc/self/task/{t}/comm"))
++                .ok()
++                .map(|s| s.trim().to_string())
+         })
++        .collect()
++}
++
++#[cfg(target_os = "linux")]
++fn affinity_cpus() -> Option<usize> {
++    // SAFETY: an all-zero cpu_set_t is empty, and sched_getaffinity fills it.
++    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
++    // SAFETY: `set` is a cpu_set_t of the size passed.
++    let r = unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) };
++    // SAFETY: `set` was filled by sched_getaffinity.
++    (r == 0).then(|| unsafe { libc::CPU_COUNT(&set) } as usize)
++}
++
++#[cfg(not(target_os = "linux"))]
++fn affinity_cpus() -> Option<usize> {
++    None
++}
++
++fn hostname() -> Option<String> {
++    let mut buf = [0u8; 256];
++    // SAFETY: `buf` is writable for its length.
++    let r = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
++    if r != 0 {
++        return None;
+     }
++    let n = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
++    Some(String::from_utf8_lossy(&buf[..n]).into_owned())
++}
++
++fn machine() -> String {
++    // The `uname -m` names of the two targets.
++    std::env::consts::ARCH.to_string()
++}
++
++// ── the run's files ─────────────────────────────────────────────────
+ 
+-    fn mark(&mut self, phase: &str, mark: &str) -> io::Result<(u64, u64)> {
++/// The phase marks of one run: phases.jsonl, stdout, and their times.
++struct Marks {
++    file: File,
++    id: String,
++    label: String,
++    at: BTreeMap<&'static str, BTreeMap<&'static str, u64>>,
++    order: Vec<&'static str>,
++}
++
++impl Marks {
++    fn mark(&mut self, phase: &'static str, mark: &'static str) -> io::Result<u64> {
+         let (m, e) = (mono_ns(), epoch_ns());
+-        if let Some(f) = &mut self.phases {
+-            let line = json!({"phase": phase, "mark": mark, "mono_ns": m, "epoch_ns": e,
+-                              "pid": std::process::id()});
+-            writeln!(f, "{line}")?;
+-            f.flush()?;
+-        }
++        let line = json!({"phase": phase, "mark": mark, "mono_ns": m, "epoch_ns": e,
++                          "pid": std::process::id(), "cell": self.id, "pass": self.label});
++        writeln!(self.file, "{line}")?;
++        self.file.flush()?;
+         let mut out = io::stdout().lock();
+-        writeln!(out, "PHASE {phase} {mark} mono_ns={m} epoch_ns={e}")?;
++        writeln!(
++            out,
++            "PHASE {phase} {mark} mono_ns={m} epoch_ns={e} cell={} pass={}",
++            self.id, self.label
++        )?;
+         out.flush()?;
+-        Ok((m, e))
++        if !self.at.contains_key(phase) {
++            self.order.push(phase);
++        }
++        self.at.entry(phase).or_default().insert(mark, m);
++        Ok(m)
+     }
+ 
+-    fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+-        match &self.dir {
+-            Some(d) => write_atomic(&d.join(name), bytes),
+-            None => Ok(()),
++    fn phases_json(&self) -> Value {
++        let mut m = Map::new();
++        for p in &self.order {
++            let mut o = Map::new();
++            for k in ["START", "END"] {
++                if let Some(v) = self.at[p].get(k) {
++                    o.insert(k.to_string(), json!(v));
++                }
++            }
++            m.insert(p.to_string(), Value::Object(o));
+         }
++        Value::Object(m)
+     }
+ 
+-    fn path(&self, name: &str) -> Option<PathBuf> {
+-        self.dir.as_ref().map(|d| d.join(name))
++    fn secs(&self, phase: &str) -> f64 {
++        let p = &self.at[phase];
++        secs(p["END"] - p["START"])
+     }
+ }
+ 
+ /// Write `path` through a temporary file and a rename, so a reader never sees half of it.
+ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+-    let tmp = path.with_extension("tmp");
++    let mut tmp = path.as_os_str().to_owned();
++    tmp.push(".tmp");
++    let tmp = PathBuf::from(tmp);
+     {
+         let mut f = File::create(&tmp)?;
+         f.write_all(bytes)?;
+@@ -214,6 +365,12 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+     fs::rename(tmp, path)
+ }
+ 
++fn write_json(path: &Path, v: &Value) -> io::Result<()> {
++    let mut s = serde_json::to_string_pretty(v).unwrap();
++    s.push('\n');
++    write_atomic(path, s.as_bytes())
++}
++
+ fn env_secs(name: &str, default: f64) -> f64 {
+     std::env::var(name)
+         .ok()
+@@ -222,18 +379,36 @@ fn env_secs(name: &str, default: f64) -> f64 {
+         .unwrap_or(default)
+ }
+ 
+-// ── the prompts ─────────────────────────────────────────────────────
++/// This cell's fastokens environment, set before anything of fastokens runs (the
++/// pool reads it when first used): the caller's `FASTOKENS_*` are removed and
++/// returned. The pool is off in every cell.
++fn set_environment(spec: &CellSpec) -> Map<String, Value> {
++    let mut inherited = Map::new();
++    for k in FASTOKENS_VARS {
++        if let Ok(v) = std::env::var(k) {
++            inherited.insert(k.to_string(), json!(v));
++        }
++        // SAFETY: called at startup, before this process starts any thread.
++        unsafe { std::env::remove_var(k) };
++    }
++    if spec.pool == "off" {
++        // SAFETY: as above.
++        unsafe { std::env::set_var("FASTOKENS_BPE_THREADS", "1") };
++    }
++    inherited
++}
++
++// ── the requests ────────────────────────────────────────────────────
+ 
+ struct Record {
+-    client: i64,
+     key: String,
+     text: String,
+ }
+ 
+-/// The records of a rendered-prompts file in file order, stopping as soon as one
+-/// client reaches `per_client` (the file is round-robin over the clients, so that
+-/// is the first `per_client` of each), the warm-up request (client -1) included:
+-/// `records()` of the kit's tok_bench.py.
++/// The requests of a rendered-prompts file in file order, stopping at the first
++/// record of a client (>= 0) that has had `per_client` already, without the
++/// warm-up request (client -1): `records(path, per_client)` of the kit's
++/// tok_bench.py without the warm-up, as the Python driver reads them.
+ fn records(path: &Path, per_client: usize) -> io::Result<Vec<Record>> {
+     let mut f = BufReader::with_capacity(1 << 20, File::open(path)?);
+     let mut seen: HashMap<i64, usize> = HashMap::new();
+@@ -260,10 +435,12 @@ fn records(path: &Path, per_client: usize) -> io::Result<Vec<Record>> {
+         f.read_exact(&mut buf)?;
+         let mut nl = [0u8; 1];
+         f.read_exact(&mut nl)?;
++        if client < 0 {
++            continue;
++        }
+         let text = String::from_utf8(buf)
+             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "prompt is not UTF-8"))?;
+         out.push(Record {
+-            client,
+             key: key.to_string(),
+             text,
+         });
+@@ -275,7 +452,7 @@ fn records(path: &Path, per_client: usize) -> io::Result<Vec<Record>> {
+ #[derive(Clone, Copy)]
+ enum Occ {
+     Token(u32),
+-    /// A non-empty text segment `start..end` of the prompt; `uniq` indexes `Setup::uniq`.
++    /// A non-empty text segment `start..end` of the request; `uniq` indexes `Setup::uniq`.
+     Text {
+         start: u32,
+         end: u32,
+@@ -303,14 +480,14 @@ struct Uniq {
+     end: u32,
+     ids_off: usize,
+     ids_len: usize,
++    /// Whether a request that goes through the cache sends it.
++    cached: bool,
+ }
+ 
+ struct Setup {
+     prompts: Vec<Prompt>,
+     uniq: Vec<Uniq>,
+     ids: Vec<u32>,
+-    /// Per-request blake2b-8 of the ids (the kit's .digests), in request order.
+-    digests: Vec<String>,
+     facts: Value,
+ }
+ 
+@@ -334,6 +511,15 @@ impl Setup {
+             }
+         }
+     }
++
++    /// The distinct segments an encode sends through the cache, in first-sent order.
++    fn cached_uniq(&self) -> impl Iterator<Item = (u32, &Uniq)> {
++        self.uniq
++            .iter()
++            .enumerate()
++            .filter(|(_, u)| u.cached)
++            .map(|(i, u)| (i as u32, u))
++    }
+ }
+ 
+ fn load_tokenizer(path: &Path) -> Result<Tokenizer, String> {
+@@ -343,15 +529,15 @@ fn load_tokenizer(path: &Path) -> Result<Tokenizer, String> {
+     // As the Python Tokenizer.from_file does: the JSON alone, default options.
+     let mut tok = Tokenizer::from_json_with_options(json, TokenizerOptions::default())
+         .map_err(|e| e.to_string())?;
+-    // The cells build their own caches; the tokenizer's own (FASTOKENS_SEGMENT_CACHE) stays off.
++    // The cells build their own caches.
+     tok.enable_segment_cache(0);
+     Ok(tok)
+ }
+ 
+-fn setup(a: &Args, tok: &Tokenizer) -> Result<Setup, String> {
++fn setup(prompts_path: &Path, per_client: usize, tok: &Tokenizer) -> Result<Setup, String> {
+     let t0 = mono_ns();
+-    let recs =
+-        records(&a.prompts, a.per_client).map_err(|e| format!("{}: {e}", a.prompts.display()))?;
++    let recs = records(prompts_path, per_client)
++        .map_err(|e| format!("{}: {e}", prompts_path.display()))?;
+     if recs.is_empty() {
+         return Err("no requests read".into());
+     }
+@@ -360,9 +546,7 @@ fn setup(a: &Args, tok: &Tokenizer) -> Result<Setup, String> {
+     let mut uniq: Vec<Uniq> = Vec::new();
+     let mut ids: Vec<u32> = Vec::new();
+     let mut index: HashMap<String, u32> = HashMap::new();
+-    let mut clients = std::collections::BTreeMap::<i64, usize>::new();
+     for (pi, r) in recs.into_iter().enumerate() {
+-        *clients.entry(r.client).or_default() += 1;
+         let segs = match __bench_identity_segments(tok, &r.text) {
+             None => {
+                 return Err(format!(
+@@ -379,7 +563,11 @@ fn setup(a: &Args, tok: &Tokenizer) -> Result<Setup, String> {
+             Some(v) => (v.len(), !matches!(v.as_slice(), [Segment::Text(_)])),
+         };
+         match &segs {
+-            None => {}
++            None => occs.push(Occ::Text {
++                start: 0,
++                end: r.text.len() as u32,
++                uniq: u32::MAX,
++            }),
+             Some(v) => {
+                 for s in v {
+                     match *s {
+@@ -397,17 +585,10 @@ fn setup(a: &Args, tok: &Tokenizer) -> Result<Setup, String> {
+                 }
+             }
+         }
+-        if segs.is_none() {
+-            occs.push(Occ::Text {
+-                start: 0,
+-                end: r.text.len() as u32,
+-                uniq: u32::MAX,
+-            });
+-        }
+         drop(segs);
+         // Distinct segments, in the order the requests first send them, each
+         // encoded once on its own (the cache's premise: a segment's ids depend on
+-        // its text alone).
++        // its text alone; checked below against whole encodes).
+         for o in occs.iter_mut() {
+             if let Occ::Text {
+                 start,
+@@ -416,7 +597,7 @@ fn setup(a: &Args, tok: &Tokenizer) -> Result<Setup, String> {
+             } = o
+             {
+                 let t = &r.text[*start as usize..*end as usize];
+-                *u = match index.get(t) {
++                let i = match index.get(t) {
+                     Some(&i) => i,
+                     None => {
+                         let seg_ids: Vec<u32> = tok
+@@ -429,12 +610,15 @@ fn setup(a: &Args, tok: &Tokenizer) -> Result<Setup, String> {
+                             end: *end,
+                             ids_off: ids.len(),
+                             ids_len: seg_ids.len(),
++                            cached: false,
+                         });
+                         ids.extend_from_slice(&seg_ids);
+                         index.insert(t.to_string(), i);
+                         i
+                     }
+                 };
++                uniq[i as usize].cached |= cached;
++                *u = i;
+             }
+         }
+         prompts.push(Prompt {
+@@ -452,80 +636,110 @@ fn setup(a: &Args, tok: &Tokenizer) -> Result<Setup, String> {
+         prompts,
+         uniq,
+         ids,
+-        digests: Vec::new(),
+         facts: Value::Null,
+     };
+-    // Every request's ids, its digest, and (unless told not to) the check that
+-    // they equal a whole encode of the request.
++    // Every request's ids, checked against a whole encode of it.
+     let mut buf = Vec::new();
+-    let mut digests = Vec::with_capacity(s.prompts.len());
+     let mut tokens = vec![0usize; s.prompts.len()];
+-    let mut all = Sha256::new();
+     for (i, p) in s.prompts.iter().enumerate() {
+         s.prompt_ids(p, &mut buf);
+-        if !a.no_verify_full {
+-            let full: Vec<u32> = tok
+-                .encode_unpadded(&p.text, false, AddedTokenPolicy::All)
+-                .map_err(|e| format!("{}: {e}", p.key))?;
+-            if full != buf {
+-                return Err(format!(
+-                    "{}: the ids rebuilt from its segments differ from a whole encode ({} vs {} ids)",
+-                    p.key,
+-                    buf.len(),
+-                    full.len()
+-                ));
+-            }
++        let full: Vec<u32> = tok
++            .encode_unpadded(&p.text, false, AddedTokenPolicy::All)
++            .map_err(|e| format!("{}: {e}", p.key))?;
++        if full != buf {
++            return Err(format!(
++                "{}: the ids rebuilt from its segments differ from a whole encode ({} vs {} ids)",
++                p.key,
++                buf.len(),
++                full.len()
++            ));
+         }
+         tokens[i] = buf.len();
+-        let d = hex(&blake2b8(&ids_bytes(&buf)));
+-        all.update(format!("{}:{}\n", p.key, d).as_bytes());
+-        digests.push(d);
+     }
+     for (p, n) in s.prompts.iter_mut().zip(tokens) {
+         p.tokens = n;
+     }
+-    let t_ids = mono_ns();
+-    let mut seg_sha = Sha256::new();
+-    let mut seg_bytes = 0usize;
+-    for u in &s.uniq {
+-        let t = s.uniq_text(u);
+-        seg_sha.update(&(t.len() as u64).to_le_bytes());
+-        seg_sha.update(t.as_bytes());
+-        seg_bytes += t.len();
+-    }
++    let t_check = mono_ns();
+     let p = &s.prompts;
+     s.facts = json!({
+         "requests": p.len(),
+-        "requests_per_client": clients.iter().map(|(c, n)| (c.to_string(), json!(n))).collect::<serde_json::Map<_, _>>(),
+-        "requests_cached": p.iter().filter(|p| p.cached).count(),
+-        "request_bytes": p.iter().map(|p| p.text.len()).sum::<usize>(),
+-        "request_tokens": p.iter().map(|p| p.tokens).sum::<usize>(),
++        "requests_through_cache": p.iter().filter(|p| p.cached).count(),
+         "pieces": p.iter().map(|p| p.pieces).sum::<usize>(),
+         "added_tokens": p.iter().map(|p| p.occs.iter().filter(|o| matches!(o, Occ::Token(_))).count()).sum::<usize>(),
+         "text_segments": p.iter().filter(|p| p.cached).map(|p| p.occs.iter().filter(|o| matches!(o, Occ::Text { .. })).count()).sum::<usize>(),
+-        "distinct_segments": s.uniq.len(),
+-        "distinct_segment_bytes": seg_bytes,
+-        "distinct_segment_tokens": s.ids.len(),
+-        "distinct_segments_sha256": hex(&seg_sha.finish()),
+-        "request_ids_sha256": hex(&all.finish()),
+-        "verified_against_whole_encode": !a.no_verify_full,
++        "distinct_segments": s.cached_uniq().count(),
++        "ids_checked_against_whole_encode": true,
+         "setup_s": {"read": secs(t_read - t0), "split_and_encode_segments": secs(t_split - t_read),
+-                    "request_ids": secs(t_ids - t_split)},
++                    "check_whole_encode": secs(t_check - t_split)},
+     });
+-    s.digests = digests;
+     Ok(s)
+ }
+ 
+-fn ids_bytes(ids: &[u32]) -> Vec<u8> {
+-    let mut b = Vec::with_capacity(ids.len() * 4);
+-    for id in ids {
+-        b.extend_from_slice(&id.to_le_bytes());
++fn secs(ns: u64) -> f64 {
++    ns as f64 / 1e9
++}
++
++/// The cell's input as the contract digests it: units of strings (`input.sha256`)
++/// and one result per unit (`first_pass.ids_digest`).
++struct Input {
++    name: &'static str,
++    sha256: String,
++    bytes: u64,
++    units: u64,
++    /// Ids digest and token count of the results setup computed.
++    ids_digest: String,
++    tokens: u64,
++    info: Value,
++}
++
++fn input_of(spec: &CellSpec, s: &Setup, per_client: usize) -> Input {
++    let mut sha = Sha256::new();
++    let mut ids = Blake2b::new(16);
++    let (mut bytes, mut units, mut tokens) = (0u64, 0u64, 0u64);
++    let mut unit = |text: &str, res: &[u32]| {
++        sha.update(&1u64.to_le_bytes());
++        sha.update(&(text.len() as u64).to_le_bytes());
++        sha.update(text.as_bytes());
++        ids_update(&mut ids, res);
++        bytes += text.len() as u64;
++        units += 1;
++        tokens += res.len() as u64;
++    };
++    let info = if spec.input == "prod" {
++        let mut buf = Vec::new();
++        for p in &s.prompts {
++            s.prompt_ids(p, &mut buf);
++            unit(&p.text, &buf);
++        }
++        json!({"file": PROMPTS, "per_client": per_client, "requests": s.prompts.len(),
++               "unit": "one request (one encode call)"})
++    } else {
++        for (i, u) in s.cached_uniq() {
++            unit(s.uniq_text(u), s.uniq_ids(i));
++        }
++        json!({"file": PROMPTS, "per_client": per_client, "derived_from": "prod",
++               "unit": "one distinct text segment between added tokens, in the order the requests first send it"})
++    };
++    Input {
++        name: spec.input,
++        sha256: hex(&sha.finish()),
++        bytes,
++        units,
++        ids_digest: hex(&ids.finish()),
++        tokens,
++        info,
+     }
+-    b
+ }
+ 
+-fn secs(ns: u64) -> f64 {
+-    ns as f64 / 1e9
++fn ids_update(h: &mut Blake2b, ids: &[u32]) {
++    h.update(&(ids.len() as u64).to_le_bytes());
++    let mut b = [0u8; 4096];
++    for chunk in ids.chunks(1024) {
++        for (j, id) in chunk.iter().enumerate() {
++            b[4 * j..4 * j + 4].copy_from_slice(&id.to_le_bytes());
++        }
++        h.update(&b[..4 * chunk.len()]);
++    }
+ }
+ 
+ // ── the four parts ──────────────────────────────────────────────────
+@@ -536,15 +750,14 @@ struct PassResult {
+     /// Segments handed to the cache (insert), looked up (replay, hits) or split
+     /// pieces (split).
+     ops: u64,
+-    /// Token ids the pass wrote: inserted (insert), produced (replay, hits);
+-    /// for split, the encode tokens of the requests split.
++    /// Token ids the pass went over (see `PassSize`); for replay and hits, the
++    /// ids it produced.
+     tokens: u64,
+-    /// Text bytes the pass went over.
+-    bytes: u64,
+-    /// Lookups that hit and missed (replay, hits), from the cache's own counters.
++    /// The cache's counters over the pass (replay, hits) and its size at the end.
+     hits: u64,
+     misses: u64,
+-    /// The cache at the end of the pass (insert, replay, hits).
++    hit_bytes: u64,
++    miss_bytes: u64,
+     entries: u64,
+     cache_bytes: u64,
+ }
+@@ -565,16 +778,23 @@ struct InsertWork<'s> {
+ 
+ /// Work prepared once, outside the measured passes, so that a pass only walks it.
+ enum Work<'s> {
+-    Insert(Vec<InsertWork<'s>>),
++    Insert {
++        work: Vec<InsertWork<'s>>,
++        /// The next pass's cache, built before the current one is freed (see
++        /// `pass_insert`).
++        next: std::cell::RefCell<Option<BenchSegmentCache>>,
++    },
+     /// The requests an encode sends through the cache, in order.
+-    Replay(Vec<Vec<Piece<'s>>>),
++    Replay {
++        reqs: Vec<Vec<Piece<'s>>>,
++        next: std::cell::RefCell<Option<BenchSegmentCache>>,
++    },
+     /// Every request.
+     Split(Vec<&'s str>),
+     Hits {
+         cache: BenchSegmentCache,
+-        /// Per cached request (its index in `Setup::prompts`): its pieces, without
+-        /// the segments the cache does not hold (too large for the budget).
+-        reqs: Vec<(u32, Vec<Piece<'s>>)>,
++        /// Per cached request: its pieces.
++        reqs: Vec<Vec<Piece<'s>>>,
+     },
+ }
+ 
+@@ -583,7 +803,6 @@ enum Work<'s> {
+ struct PassSize {
+     ops: u64,
+     tokens: u64,
+-    bytes: u64,
+ }
+ 
+ fn pieces<'s>(s: &'s Setup, p: &'s Prompt) -> Vec<Piece<'s>> {
+@@ -598,121 +817,99 @@ fn pieces<'s>(s: &'s Setup, p: &'s Prompt) -> Vec<Piece<'s>> {
+         .collect()
+ }
+ 
+-fn size_of(reqs: &[&[Piece<'_>]]) -> PassSize {
+-    let mut z = PassSize::default();
+-    for r in reqs {
+-        for x in r.iter() {
+-            match *x {
+-                Piece::Token(_) => z.tokens += 1,
+-                Piece::Text(t, ids) => {
+-                    z.ops += 1;
+-                    z.bytes += t.len() as u64;
+-                    z.tokens += ids.len() as u64;
+-                }
+-            }
+-        }
+-    }
+-    z
++fn ops_of(reqs: &[Vec<Piece<'_>>]) -> u64 {
++    reqs.iter()
++        .flatten()
++        .filter(|x| matches!(x, Piece::Text(..)))
++        .count() as u64
+ }
+ 
+-fn prepare<'s>(a: &Args, s: &'s Setup) -> (Work<'s>, PassSize, Value) {
+-    let budget = a.budget_mib << 20;
+-    match a.mode {
++fn prepare<'s>(
++    spec: &CellSpec,
++    budget: usize,
++    s: &'s Setup,
++) -> Result<(Work<'s>, PassSize, Value), String> {
++    let cached = || s.prompts.iter().filter(|p| p.cached);
++    let all_tokens: u64 = s.prompts.iter().map(|p| p.tokens as u64).sum();
++    match spec.op {
+         Mode::Insert => {
+-            // The distinct segments of the requests that go through the cache, in
+-            // first-sent order: what a cold cache inserts, once each.
+-            let mut seen = vec![false; s.uniq.len()];
+             let mut work = Vec::new();
+             let mut z = PassSize::default();
+-            for p in s.prompts.iter().filter(|p| p.cached) {
+-                for o in &p.occs {
+-                    if let Occ::Text { uniq, .. } = *o
+-                        && !std::mem::replace(&mut seen[uniq as usize], true)
+-                    {
+-                        let t = s.uniq_text(&s.uniq[uniq as usize]).as_bytes();
+-                        let ids = s.uniq_ids(uniq);
+-                        z.ops += 1;
+-                        z.bytes += t.len() as u64;
+-                        z.tokens += ids.len() as u64;
+-                        work.push(InsertWork {
+-                            key: __bench_segcache_fixed_key(t),
+-                            text: t,
+-                            ids,
+-                        });
+-                    }
+-                }
++            for (i, u) in s.cached_uniq() {
++                let t = s.uniq_text(u).as_bytes();
++                let ids = s.uniq_ids(i);
++                z.ops += 1;
++                z.tokens += ids.len() as u64;
++                work.push(InsertWork {
++                    key: __bench_segcache_fixed_key(t),
++                    text: t,
++                    ids,
++                });
+             }
+-            (Work::Insert(work), z, json!({"inserts_per_pass": z.ops}))
++            let facts = json!({"inserts_per_iteration": z.ops});
++            let next = std::cell::RefCell::new(Some(__bench_segcache_new(budget)));
++            Ok((Work::Insert { work, next }, z, facts))
+         }
+         Mode::Replay => {
+-            let reqs: Vec<Vec<Piece<'s>>> = s
+-                .prompts
+-                .iter()
+-                .filter(|p| p.cached)
+-                .map(|p| pieces(s, p))
+-                .collect();
+-            let z = size_of(&reqs.iter().map(Vec::as_slice).collect::<Vec<_>>());
+-            (
+-                Work::Replay(reqs),
+-                z,
+-                json!({"requests_per_pass": s.prompts.iter().filter(|p| p.cached).count()}),
+-            )
++            let reqs: Vec<Vec<Piece<'s>>> = cached().map(|p| pieces(s, p)).collect();
++            let z = PassSize {
++                ops: ops_of(&reqs),
++                tokens: cached().map(|p| p.tokens as u64).sum(),
++            };
++            let facts =
++                json!({"requests_per_iteration": reqs.len(), "lookups_per_iteration": z.ops});
++            let next = std::cell::RefCell::new(Some(__bench_segcache_new(budget)));
++            Ok((Work::Replay { reqs, next }, z, facts))
+         }
+         Mode::Split => {
+             let texts: Vec<&str> = s.prompts.iter().map(|p| p.text.as_str()).collect();
+             let z = PassSize {
+                 ops: s.prompts.iter().map(|p| p.pieces as u64).sum(),
+-                tokens: s.prompts.iter().map(|p| p.tokens as u64).sum(),
+-                bytes: texts.iter().map(|t| t.len() as u64).sum(),
++                tokens: all_tokens,
+             };
+-            (
++            Ok((
+                 Work::Split(texts),
+                 z,
+-                json!({"requests_per_pass": s.prompts.len()}),
+-            )
++                json!({"requests_per_iteration": s.prompts.len()}),
++            ))
+         }
+         Mode::Hits => {
+-            // Fill a cache the way the traffic does (each segment inserted at its
+-            // first miss), then keep only the segments it holds.
++            // Fill a cache the way the traffic does: each segment inserted at its
++            // first miss.
+             let cache = __bench_segcache_new(budget);
+             let mut out = Vec::new();
+-            for p in s.prompts.iter().filter(|p| p.cached) {
+-                for x in pieces(s, p) {
+-                    if let Piece::Text(t, ids) = x {
+-                        if !__bench_segcache_hit(&cache, t, &mut out) {
+-                            let k = __bench_segcache_key(&cache, t.as_bytes());
+-                            __bench_segcache_insert(&cache, k, t.as_bytes(), ids);
+-                        }
+-                        out.clear();
++            let reqs: Vec<Vec<Piece<'s>>> = cached().map(|p| pieces(s, p)).collect();
++            for x in reqs.iter().flatten() {
++                if let Piece::Text(t, ids) = *x {
++                    if !__bench_segcache_hit(&cache, t, &mut out) {
++                        let k = __bench_segcache_key(&cache, t.as_bytes());
++                        __bench_segcache_insert(&cache, k, t.as_bytes(), ids);
+                     }
++                    out.clear();
+                 }
+             }
+-            let mut reqs = Vec::new();
+-            let (mut dropped, mut dropped_bytes) = (0u64, 0u64);
+-            for (pi, p) in s.prompts.iter().enumerate().filter(|(_, p)| p.cached) {
+-                let mut kept = Vec::with_capacity(p.occs.len());
+-                for x in pieces(s, p) {
+-                    match x {
+-                        Piece::Token(_) => kept.push(x),
+-                        Piece::Text(t, _) => {
+-                            out.clear();
+-                            if __bench_segcache_hit(&cache, t, &mut out) {
+-                                kept.push(x);
+-                            } else {
+-                                dropped += 1;
+-                                dropped_bytes += t.len() as u64;
+-                            }
+-                        }
+-                    }
++            // Every segment must now be a hit: one that is not (too large for the
++            // budget, or evicted) would make the loop tokenize nothing for it.
++            let mut missing = 0u64;
++            for x in reqs.iter().flatten() {
++                if let Piece::Text(t, _) = *x {
++                    out.clear();
++                    missing += u64::from(!__bench_segcache_hit(&cache, t, &mut out));
+                 }
+-                reqs.push((pi as u32, kept));
+             }
+-            let z = size_of(&reqs.iter().map(|(_, v)| v.as_slice()).collect::<Vec<_>>());
++            if missing > 0 {
++                return Err(format!(
++                    "hits: {missing} segments are not held by a {budget}-byte cache"
++                ));
++            }
++            let z = PassSize {
++                ops: ops_of(&reqs),
++                tokens: cached().map(|p| p.tokens as u64).sum(),
++            };
+             let st = __bench_segcache_stats(&cache);
+-            let facts = json!({"filled": stats_json(&st), "segments_not_held": dropped,
+-                               "segment_bytes_not_held": dropped_bytes,
+-                               "requests_per_pass": reqs.len()});
+-            (Work::Hits { cache, reqs }, z, facts)
++            let facts = json!({"filled": stats_json(&st), "requests_per_iteration": reqs.len(),
++                               "lookups_per_iteration": z.ops});
++            Ok((Work::Hits { cache, reqs }, z, facts))
+         }
+     }
+ }
+@@ -722,18 +919,28 @@ fn stats_json(s: &SegmentCacheStats) -> Value {
+            "entries": s.entries, "bytes": s.bytes, "max_bytes": s.max_bytes})
+ }
+ 
++/// One pass of `insert`: every insert into a fresh cache, then the next pass's
++/// cache is built and this one freed. Building the next one first means the
++/// allocator's deferred work for the frees (sorting the freed chunks back into
++/// its bins on a later allocation) falls on the next pass's inserts, as it falls
++/// on later allocations in an encode, not on building a cache.
+ #[inline(never)]
+-fn pass_insert(w: &[InsertWork<'_>], budget: usize, z: PassSize) -> PassResult {
+-    let cache = __bench_segcache_new(budget);
++fn pass_insert(
++    w: &[InsertWork<'_>],
++    next: &std::cell::RefCell<Option<BenchSegmentCache>>,
++    budget: usize,
++    z: PassSize,
++) -> PassResult {
++    let cache = next.borrow_mut().take().unwrap();
+     for x in w {
+         __bench_segcache_insert(&cache, x.key, x.text, x.ids);
+     }
+     let st = __bench_segcache_stats(&cache);
++    *next.borrow_mut() = Some(__bench_segcache_new(budget));
+     drop(cache);
+     PassResult {
+         ops: z.ops,
+         tokens: z.tokens,
+-        bytes: z.bytes,
+         entries: st.entries as u64,
+         cache_bytes: st.bytes as u64,
+         ..PassResult::default()
+@@ -743,12 +950,13 @@ fn pass_insert(w: &[InsertWork<'_>], budget: usize, z: PassSize) -> PassResult {
+ #[inline(never)]
+ fn pass_replay(
+     reqs: &[Vec<Piece<'_>>],
++    next: &std::cell::RefCell<Option<BenchSegmentCache>>,
+     budget: usize,
+     z: PassSize,
+     out: &mut Vec<u32>,
+-    mut digests: Option<&mut Vec<String>>,
++    mut first: Option<&mut Blake2b>,
+ ) -> PassResult {
+-    let cache = __bench_segcache_new(budget);
++    let cache = next.borrow_mut().take().unwrap();
+     let mut tokens = 0u64;
+     for r in reqs {
+         out.clear();
+@@ -767,18 +975,20 @@ fn pass_replay(
+             }
+         }
+         tokens += out.len() as u64;
+-        if let Some(d) = digests.as_deref_mut() {
+-            d.push(hex(&blake2b8(&ids_bytes(out))));
++        if let Some(h) = first.as_deref_mut() {
++            ids_update(h, out);
+         }
+     }
+     let st = __bench_segcache_stats(&cache);
++    *next.borrow_mut() = Some(__bench_segcache_new(budget));
+     drop(cache);
+     PassResult {
+         ops: z.ops,
+         tokens,
+-        bytes: z.bytes,
+         hits: st.hits,
+         misses: st.misses,
++        hit_bytes: st.hit_bytes,
++        miss_bytes: st.miss_bytes,
+         entries: st.entries as u64,
+         cache_bytes: st.bytes as u64,
+     }
+@@ -797,7 +1007,6 @@ fn pass_split(texts: &[&str], tok: &Tokenizer, z: PassSize) -> PassResult {
+     PassResult {
+         ops,
+         tokens: z.tokens,
+-        bytes: z.bytes,
+         ..PassResult::default()
+     }
+ }
+@@ -805,14 +1014,14 @@ fn pass_split(texts: &[&str], tok: &Tokenizer, z: PassSize) -> PassResult {
+ #[inline(never)]
+ fn pass_hits(
+     cache: &BenchSegmentCache,
+-    reqs: &[(u32, Vec<Piece<'_>>)],
++    reqs: &[Vec<Piece<'_>>],
+     z: PassSize,
+     out: &mut Vec<u32>,
+-    mut digests: Option<&mut Vec<String>>,
++    mut first: Option<&mut Blake2b>,
+ ) -> PassResult {
+     let before = __bench_segcache_stats(cache);
+     let mut tokens = 0u64;
+-    for (_, r) in reqs {
++    for r in reqs {
+         out.clear();
+         for x in r {
+             match *x {
+@@ -823,289 +1032,450 @@ fn pass_hits(
+             }
+         }
+         tokens += out.len() as u64;
+-        if let Some(d) = digests.as_deref_mut() {
+-            d.push(hex(&blake2b8(&ids_bytes(out))));
++        if let Some(h) = first.as_deref_mut() {
++            ids_update(h, out);
+         }
+     }
+     let after = __bench_segcache_stats(cache);
+     PassResult {
+         ops: z.ops,
+         tokens,
+-        bytes: z.bytes,
+         hits: after.hits - before.hits,
+         misses: after.misses - before.misses,
++        hit_bytes: after.hit_bytes - before.hit_bytes,
++        miss_bytes: after.miss_bytes - before.miss_bytes,
+         entries: after.entries as u64,
+         cache_bytes: after.bytes as u64,
+     }
+ }
+ 
+ fn run_pass(
+-    a: &Args,
+     tok: &Tokenizer,
+     work: &Work<'_>,
++    budget: usize,
+     z: PassSize,
+     out: &mut Vec<u32>,
+-    digests: Option<&mut Vec<String>>,
++    first: Option<&mut Blake2b>,
+ ) -> PassResult {
+-    let budget = a.budget_mib << 20;
+     match work {
+-        Work::Insert(w) => pass_insert(w, budget, z),
+-        Work::Replay(reqs) => pass_replay(reqs, budget, z, out, digests),
++        Work::Insert { work, next } => pass_insert(work, next, budget, z),
++        Work::Replay { reqs, next } => pass_replay(reqs, next, budget, z, out, first),
+         Work::Split(texts) => pass_split(texts, tok, z),
+-        Work::Hits { cache, reqs } => pass_hits(cache, reqs, z, out, digests),
+-    }
+-}
+-
+-/// The warm-up pass's check: what it produced must be what setup computed.
+-fn check_warmup(
+-    a: &Args,
+-    s: &Setup,
+-    r: &PassResult,
+-    d: &[String],
+-    work: &Work<'_>,
+-) -> Result<Value, String> {
+-    let cached: Vec<&Prompt> = s.prompts.iter().filter(|p| p.cached).collect();
+-    let want_d: Vec<&String> = s
+-        .prompts
+-        .iter()
+-        .zip(&s.digests)
+-        .filter(|(p, _)| p.cached)
+-        .map(|(_, d)| d)
+-        .collect();
+-    match a.mode {
+-        Mode::Replay => {
+-            if d.len() != want_d.len() || d.iter().zip(&want_d).any(|(x, y)| x != *y) {
+-                return Err("replay: the ids of a request differ from setup's".into());
+-            }
+-            Ok(json!({"ids_match_setup": true, "requests_checked": d.len()}))
+-        }
+-        Mode::Hits => {
+-            if r.misses != 0 {
+-                return Err(format!("hits: {} misses in the warm-up pass", r.misses));
+-            }
+-            let Work::Hits { reqs, .. } = work else {
+-                unreachable!()
+-            };
+-            // Requests with a segment the cache does not hold give partial ids; compare the others.
+-            let full: Vec<usize> = reqs
+-                .iter()
+-                .enumerate()
+-                .filter(|(_, (pi, kept))| kept.len() == s.prompts[*pi as usize].occs.len())
+-                .map(|(i, _)| i)
+-                .collect();
+-            for &i in &full {
+-                if d[i] != *want_d[i] {
+-                    return Err(format!(
+-                        "hits: ids of {} differ from setup's",
+-                        cached[i].key
+-                    ));
+-                }
+-            }
+-            Ok(
+-                json!({"ids_match_setup": true, "requests_checked": full.len(),
+-                      "requests_partial": reqs.len() - full.len()}),
+-            )
+-        }
+-        Mode::Split => {
+-            let want: usize = s.prompts.iter().map(|p| p.pieces).sum();
+-            if r.ops as usize != want {
+-                return Err(format!("split: {} pieces, setup had {want}", r.ops));
+-            }
+-            Ok(json!({"pieces_match_setup": true}))
+-        }
+-        Mode::Insert => Ok(json!({})),
++        Work::Hits { cache, reqs } => pass_hits(cache, reqs, z, out, first),
+     }
+ }
+ 
+ // ── main ────────────────────────────────────────────────────────────
+ 
+ fn main() {
+-    let a = Args::parse();
+-    if let Err(e) = run(&a) {
+-        eprintln!("segcells {}: {e}", a.mode.name());
++    let cli = Cli::parse();
++    let r = match &cli.cmd {
++        Cmd::List => list(),
++        Cmd::Run(a) => run_cell(&a.c, Some(a)),
++        Cmd::Calibrate(c) => run_cell(c, None),
++    };
++    if let Err(e) = r {
++        eprintln!("segcells: {e}");
+         std::process::exit(1);
+     }
+ }
+ 
+-fn run(a: &Args) -> Result<(), String> {
+-    let t_start = mono_ns();
++fn list() -> Result<(), String> {
++    let mut out = io::stdout().lock();
++    let w = |out: &mut io::StdoutLock, cols: &[&str]| writeln!(out, "{}", cols.join("\t"));
++    w(&mut out, &LIST_COLUMNS).map_err(|e| e.to_string())?;
++    for c in CELLS {
++        for k in c.configs {
++            let id = format!("{}.{k}", c.name);
++            w(
++                &mut out,
++                &[
++                    &id,
++                    "bin",
++                    "-",
++                    c.name,
++                    k,
++                    c.input,
++                    c.pool,
++                    "",
++                    c.op.name(),
++                    c.target,
++                    c.role,
++                ],
++            )
++            .map_err(|e| e.to_string())?;
++        }
++    }
++    Ok(())
++}
++
++/// The budget of a config: `seg-on<MiB>`, or 0 for `seg-off`.
++fn budget_of(config: &str) -> usize {
++    config
++        .strip_prefix("seg-on")
++        .and_then(|m| m.parse::<usize>().ok())
++        .map_or(0, |m| m << 20)
++}
++
++fn run_cell(c: &CommonArgs, run: Option<&RunArgs>) -> Result<(), String> {
+     let io = |e: io::Error| e.to_string();
+-    if a.cell_dir.is_none() && !a.calibrate {
+-        return Err("--cell-dir is required (only --calibrate runs without one)".into());
++    // cell.pid first, before reading anything.
++    let dir = &c.dir;
++    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
++    if dir.join("cell.pid").exists() {
++        return Err(format!(
++            "{} was used before (cell.pid exists): every run needs a new directory",
++            dir.display()
++        ));
+     }
+-    let mut cell = Cell::start(if a.calibrate {
+-        None
+-    } else {
+-        a.cell_dir.clone()
+-    })
++    write_atomic(
++        &dir.join("cell.pid"),
++        format!("{}\n", std::process::id()).as_bytes(),
++    )
+     .map_err(io)?;
+-    if std::env::var_os("FASTOKENS_INPUT_CACHE").is_some() {
+-        return Err("FASTOKENS_INPUT_CACHE is set; the cells run without the input cache".into());
+-    }
+-    if !a.calibrate && a.iters == 0 {
+-        return Err("--iters is required (see --calibrate)".into());
++    let spec = CELLS
++        .iter()
++        .find(|s| s.name == c.cell)
++        .ok_or_else(|| format!("unknown cell {} (see: segcells list)", c.cell))?;
++    if !spec.configs.contains(&c.config.as_str()) {
++        return Err(format!(
++            "cell {} runs in config {}, not {}",
++            spec.name,
++            spec.configs.join(", "),
++            c.config
++        ));
+     }
++    let id = format!("{}.{}", c.cell, c.config);
++    let label = run.map_or("calibrate".to_string(), |r| r.pass_label.clone());
++    let phases = fs::OpenOptions::new()
++        .create(true)
++        .append(true)
++        .open(dir.join("phases.jsonl"))
++        .map_err(io)?;
++    let mut marks = Marks {
++        file: phases,
++        id: id.clone(),
++        label: label.clone(),
++        at: BTreeMap::new(),
++        order: Vec::new(),
++    };
+     let go_wait_s = env_secs("CELL_GO_WAIT_S", 10.0);
+     let drain_s = env_secs("CELL_DRAIN_S", 10.0);
+ 
+-    cell.mark("setup", "START").map_err(io)?;
+-    let tok = load_tokenizer(&a.tokenizer)?;
+-    let s = setup(a, &tok)?;
+-    let (work, size, work_facts) = prepare(a, &s);
+-    // Hashed here, not after the measured passes, so nothing runs between their end
+-    // and the drain.
+-    let tok_sha = file_sha256(&a.tokenizer).map_err(io)?;
+-    let build = build_facts();
++    marks.mark("setup", "START").map_err(io)?;
++    let inherited = set_environment(spec);
++    let budget = budget_of(&c.config);
++    let tok_sha =
++        file_sha256(&c.tokenizer).map_err(|e| format!("{}: {e}", c.tokenizer.display()))?;
++    if tok_sha != TOKENIZER_SHA256 {
++        return Err(format!(
++            "{}: sha256 {tok_sha} is not GLM-5.2 tokenizer.json ({TOKENIZER_SHA256})",
++            c.tokenizer.display()
++        ));
++    }
++    let tok = load_tokenizer(&c.tokenizer)?;
++    let prompts = c.kit_tok.join(PROMPTS);
++    if !prompts.is_file() {
++        return Err(format!(
++            "missing {} (run kit-tok/gen_workload.sh)",
++            prompts.display()
++        ));
++    }
++    let s = setup(&prompts, c.per_client, &tok)?;
++    let input = input_of(spec, &s, c.per_client);
++    let (work, size, work_facts) = prepare(spec, budget, &s)?;
+     let mut out: Vec<u32> =
+         Vec::with_capacity(s.prompts.iter().map(|p| p.tokens).max().unwrap_or(0));
+-    cell.mark("setup", "END").map_err(io)?;
+-
+-    cell.mark("warmup", "START").map_err(io)?;
+-    let mut wd = Vec::new();
+-    let tw = mono_ns();
+-    let warm = run_pass(a, &tok, &work, size, &mut out, Some(&mut wd));
+-    let warm_s = secs(mono_ns() - tw);
+-    let warm_check = check_warmup(a, &s, &warm, &wd, &work)?;
+-    cell.mark("warmup", "END").map_err(io)?;
++    let loaded = loaded_facts();
++    marks.mark("setup", "END").map_err(io)?;
++
++    // The warm-up: one pass, whose results must be setup's.
++    marks.mark("warmup", "START").map_err(io)?;
++    let mut h = Blake2b::new(16);
++    let warm = run_pass(&tok, &work, budget, size, &mut out, Some(&mut h));
++    let mut checks = Map::new();
++    let ids_digest = match spec.op {
++        Mode::Replay | Mode::Hits => {
++            let d = hex(&h.finish());
++            if d != input.ids_digest || warm.tokens != input.tokens {
++                return Err(format!(
++                    "{id}: the warm-up's ids (digest {d}, {} tokens) are not setup's ({}, {})",
++                    warm.tokens, input.ids_digest, input.tokens
++                ));
++            }
++            checks.insert("ids_equal_whole_encode".into(), json!(true));
++            if spec.op == Mode::Hits {
++                if warm.misses != 0 {
++                    return Err(format!("{id}: {} misses in the warm-up pass", warm.misses));
++                }
++                checks.insert("warmup_misses".into(), json!(0));
++            }
++            d
++        }
++        Mode::Split => {
++            let want: u64 = s.prompts.iter().map(|p| p.pieces as u64).sum();
++            if warm.ops != want {
++                return Err(format!("{id}: {} split pieces, setup had {want}", warm.ops));
++            }
++            checks.insert("pieces_equal_setup".into(), json!(true));
++            checks.insert("ids_equal_whole_encode".into(), json!(true));
++            input.ids_digest.clone()
++        }
++        Mode::Insert => {
++            checks.insert("ids_equal_whole_encode".into(), json!(true));
++            input.ids_digest.clone()
++        }
++    };
++    let expected = match &c.expected {
++        Some(p) if p.is_file() => {
++            let v: Value = serde_json::from_str(&fs::read_to_string(p).map_err(io)?)
++                .map_err(|e| format!("{}: {e}", p.display()))?;
++            v.get("inputs").and_then(|i| i.get(input.name)).cloned()
++        }
++        _ => None,
++    };
++    match &expected {
++        Some(e) => {
++            let mine = [
++                ("input_sha256", json!(input.sha256)),
++                ("ids_digest", json!(ids_digest)),
++                ("tokens_per_iteration", json!(size.tokens)),
++            ];
++            let bad: Vec<String> = mine
++                .iter()
++                .filter(|(k, v)| e.get(*k) != Some(v))
++                .map(|(k, v)| format!("{k}={v} (expected {})", e.get(*k).unwrap_or(&Value::Null)))
++                .collect();
++            if !bad.is_empty() {
++                return Err(format!(
++                    "{id}: {} differ from the expected file: stopping before the measurement",
++                    bad.join(", ")
++                ));
++            }
++            checks.insert("matches_expected".into(), json!(true));
++        }
++        None => {
++            checks.insert("matches_expected".into(), Value::Null);
++        }
++    }
++    let threads = thread_names();
++    marks.mark("warmup", "END").map_err(io)?;
+ 
+-    if a.calibrate {
++    let Some(run) = run else {
++        // Calibration: time passes for at least CALIBRATE_S seconds and one pass.
+         let t0 = mono_ns();
+         let mut n = 0u64;
+-        while n < 2 || mono_ns() - t0 < 3_000_000_000 {
+-            run_pass(a, &tok, &work, size, &mut out, None);
++        loop {
++            run_pass(&tok, &work, budget, size, &mut out, None);
+             n += 1;
++            if secs(mono_ns() - t0) >= CALIBRATE_S {
++                break;
++            }
+         }
+         let per = secs(mono_ns() - t0) / n as f64;
+-        let iters = ((a.target_s / per).round() as u64).max(1);
+-        let line = json!({"mode": a.mode.name(), "budget_mib": a.budget_mib, "per_client": a.per_client,
+-                          "passes_timed": n, "pass_s": per, "warmup_pass_s": warm_s,
+-                          "target_s": a.target_s, "iters": iters, "window_s": per * iters as f64,
+-                          "setup": s.facts});
+-        println!("CALIBRATE {line}");
++        let res = json!({
++            "format": "fastokens-cell-calibrate", "version": FORMAT_VERSION, "id": id,
++            "cell": c.cell, "config": c.config, "per_iteration_s": per, "iterations_timed": n,
++            "setup_s": marks.secs("setup"), "warmup_s": marks.secs("warmup"),
++            "tokens_per_iteration": size.tokens, "input_sha256": input.sha256,
++            "ids_digest": ids_digest, "loaded": loaded,
++        });
++        write_json(&dir.join("calibrate.json"), &res).map_err(io)?;
++        println!("CALIBRATE {id} per_iteration_s={per:.6} iterations_timed={n}");
+         return Ok(());
++    };
++    if run.iterations < 1 {
++        return Err("--iterations must be >= 1".into());
+     }
+ 
+-    // ids of the requests (what the wheel's .digests holds for the same keys).
+-    let mut dig = serde_json::Map::new();
+-    for (p, d) in s.prompts.iter().zip(&s.digests) {
+-        dig.insert(p.key.clone(), json!(d));
+-    }
+-    cell.write("ids.digests", Value::Object(dig).to_string().as_bytes())
+-        .map_err(io)?;
+-    cell.write("ready", format!("{}\n", mono_ns()).as_bytes())
+-        .map_err(io)?;
+-
+-    // Wait (sleeping) for whoever profiles this process to create `go`.
+-    let go = cell.path("go").unwrap();
+-    let tg = mono_ns();
++    let pid = std::process::id();
++    write_atomic(
++        &dir.join("ready"),
++        format!("{pid} {}\n", mono_ns()).as_bytes(),
++    )
++    .map_err(io)?;
++    println!("READY pid={pid} cell={id} pass={label}");
++    let go = dir.join("go");
++    let tw = mono_ns();
+     let limit = (go_wait_s * 1e9) as u64;
+-    let mut go_seen = go.exists();
+-    while !go_seen && mono_ns() - tg < limit {
++    while !go.exists() && mono_ns() - tw < limit {
+         std::thread::sleep(Duration::from_millis(10));
+-        go_seen = go.exists();
+     }
+-    let go_wait = secs(mono_ns() - tg);
+-
+-    let mut results = Vec::with_capacity(a.iters as usize);
+-    let mut pass_ns = Vec::with_capacity(a.iters as usize);
+-    let (m0, e0) = cell.mark("measure", "START").map_err(io)?;
+-    let c0 = cpu_ns();
+-    for _ in 0..a.iters {
+-        let t = mono_ns();
+-        results.push(run_pass(a, &tok, &work, size, &mut out, None));
+-        pass_ns.push(mono_ns() - t);
++    let via = if go.exists() { "file" } else { "timeout" };
++    let waited_ms = (mono_ns() - tw) as f64 / 1e6;
++    println!("GO via={via} waited_ms={waited_ms:.0} cell={id} pass={label}");
++    io::stdout().flush().map_err(io)?;
++
++    // The measured window: the passes and nothing else.
++    let st0 = match &work {
++        Work::Hits { cache, .. } => Some(__bench_segcache_stats(cache)),
++        _ => None,
++    };
++    let mut results = Vec::with_capacity(run.iterations as usize);
++    let ru0 = rusage();
++    let cpu0 = clock_ns(libc::CLOCK_PROCESS_CPUTIME_ID);
++    let th0 = clock_ns(libc::CLOCK_THREAD_CPUTIME_ID);
++    let m0 = marks.mark("measure", "START").map_err(io)?;
++    for _ in 0..run.iterations {
++        results.push(run_pass(&tok, &work, budget, size, &mut out, None));
+     }
+-    let c1 = cpu_ns();
+-    let (m1, e1) = cell.mark("measure", "END").map_err(io)?;
++    let m1 = marks.mark("measure", "END").map_err(io)?;
++    let th1 = clock_ns(libc::CLOCK_THREAD_CPUTIME_ID);
++    let cpu1 = clock_ns(libc::CLOCK_PROCESS_CPUTIME_ID);
++    let ru1 = rusage();
++    let st1 = match &work {
++        Work::Hits { cache, .. } => Some(__bench_segcache_stats(cache)),
++        _ => None,
++    };
+ 
+     let same = results.iter().all(|r| *r == results[0]);
+-    let first = results[0].clone();
+-    let sum = |f: fn(&PassResult) -> u64| results.iter().map(f).sum::<u64>();
+-    let mut sorted = pass_ns.clone();
+-    sorted.sort_unstable();
++    let wall = m1 - m0;
++    let tokens = size.tokens * run.iterations;
++    let segcache = segcache_json(spec, budget, &results, st0, st1);
+     let measure = json!({
+-        "cell_kind": "bin",
+-        "program": "segcells",
+-        "mode": a.mode.name(),
+-        "budget_mib": matches!(a.mode, Mode::Insert | Mode::Replay | Mode::Hits).then_some(a.budget_mib),
+-        "per_client": a.per_client,
+-        "iters": a.iters,
+-        "tokens": sum(|r| r.tokens),
+-        "tokens_per_iter": first.tokens,
+-        "bytes": sum(|r| r.bytes),
+-        "ops": sum(|r| r.ops),
+-        "ops_per_iter": first.ops,
+-        "window": {"start_mono_ns": m0, "end_mono_ns": m1, "start_epoch_ns": e0, "end_epoch_ns": e1,
+-                   "wall_s": secs(m1 - m0), "process_cpu_s": secs(c1 - c0)},
+-        "pass_s": {"min": secs(sorted[0]), "median": secs(sorted[sorted.len() / 2]),
+-                   "max": secs(*sorted.last().unwrap())},
+-        "passes_identical": same,
+-        "per_pass": {"hits": first.hits, "misses": first.misses, "entries": first.entries,
+-                     "cache_bytes": first.cache_bytes},
+-        "warmup": {"pass_s": warm_s, "check": warm_check},
+-        "go": {"file_seen": go_seen, "waited_s": go_wait, "limit_s": go_wait_s},
+-        "input": {"prompts": a.prompts.display().to_string(), "tokenizer": a.tokenizer.display().to_string(),
+-                  "tokenizer_sha256": tok_sha, "subset": s.facts,
+-                  "work": work_facts},
+-        "build": build,
+-        "env": env_facts(),
+-        "fanout_threads": fastokens::fanout::threads(),
+-        "pid": std::process::id(),
++        "format": "fastokens-cell-measure", "version": FORMAT_VERSION, "id": id,
++        "cell": c.cell, "config": c.config, "pass": label,
++        "spec": {"input": spec.input, "pool": spec.pool, "spin_us": Value::Null, "op": spec.op.name(),
++                 "target": spec.target, "role": spec.role},
++        "type": "bin", "cache_mib": budget >> 20,
++        "iterations": run.iterations, "units_per_iteration": input.units,
++        "ops_per_iteration": size.ops,
++        "tokens_per_iteration": size.tokens, "bytes_per_iteration": input.bytes,
++        "tokens": tokens, "bytes": input.bytes * run.iterations,
++        "window": {"start_mono_ns": m0, "end_mono_ns": m1, "wall_ns": wall,
++                   "process_cpu_ns": cpu1 - cpu0, "main_thread_cpu_ns": th1 - th0,
++                   "cpu_cores": if wall > 0 { json!((cpu1 - cpu0) as f64 / wall as f64) } else { Value::Null },
++                   "minflt": ru1.minflt - ru0.minflt, "majflt": ru1.majflt - ru0.majflt,
++                   "nvcsw": ru1.nvcsw - ru0.nvcsw, "nivcsw": ru1.nivcsw - ru0.nivcsw},
++        "per_token_ns": {"wall": wall as f64 / tokens as f64,
++                         "process_cpu": (cpu1 - cpu0) as f64 / tokens as f64,
++                         "main_thread_cpu": (th1 - th0) as f64 / tokens as f64},
++        "segcache": segcache,
++        "iterations_identical": same,
++        "first_pass": {"ids_digest": ids_digest, "tokens": size.tokens, "checks": Value::Object(checks)},
++        "input": merge(json!({"generator": input.name, "sha256": input.sha256, "bytes": input.bytes,
++                              "units": input.units, "setup": s.facts, "work": work_facts,
++                              "tokenizer_sha256": tok_sha}), &input.info),
++        "loaded": loaded,
++        "env": env_json(),
++        "env_replaced": Value::Object(inherited),
++        "threads": {"total": threads.as_ref().map(Vec::len),
++                    "pool_workers": threads.as_ref().map(|t| t.iter().filter(|n| n.starts_with("fastokens-")).count()),
++                    "names": threads},
++        "affinity_cpus": affinity_cpus(), "hostname": hostname(),
++        "go": {"via": via, "waited_ms": waited_ms},
++        "phases": marks.phases_json(),
+     });
+-    cell.write(
+-        "measure.json",
+-        serde_json::to_string_pretty(&measure).unwrap().as_bytes(),
+-    )
+-    .map_err(io)?;
++    write_json(&dir.join("measure.json"), &measure).map_err(io)?;
+     if !same {
+-        eprintln!(
+-            "segcells {}: passes differ (see measure.json)",
+-            a.mode.name()
+-        );
++        eprintln!("segcells: {id}: the passes did not all do the same (see measure.json)");
+     }
+ 
+     // Keep the PID alive while the profiler wraps up; not part of the measurement.
+-    cell.mark("drain", "START").map_err(io)?;
+-    let td = mono_ns();
++    let d0 = marks.mark("drain", "START").map_err(io)?;
+     let dl = (drain_s * 1e9) as u64;
+     let mut spins = 0u64;
+-    while mono_ns() - td < dl {
++    while mono_ns() - d0 < dl {
+         spins = std::hint::black_box(spins + 1);
+     }
+-    let drained = secs(mono_ns() - td);
+-    cell.mark("drain", "END").map_err(io)?;
+-    let exit = json!({"exit_code": 0, "drain_s": drained, "drain_limit_s": drain_s,
+-                      "run_wall_s": secs(mono_ns() - t_start), "pid": std::process::id()});
+-    cell.write(
+-        "exit.json",
+-        serde_json::to_string_pretty(&exit).unwrap().as_bytes(),
+-    )
+-    .map_err(io)?;
++    let d1 = marks.mark("drain", "END").map_err(io)?;
++    let exit = json!({"exit_code": 0, "id": id, "pass": label, "pid": pid,
++                      "drain_s": secs(d1 - d0), "drain_target_s": drain_s,
++                      "end_mono_ns": mono_ns(), "end_epoch_ns": epoch_ns()});
++    write_json(&dir.join("exit.json"), &exit).map_err(io)?;
+     Ok(())
+ }
+ 
+-fn env_facts() -> Value {
+-    let mut m = serde_json::Map::new();
+-    for (k, v) in std::env::vars() {
+-        if k.starts_with("FASTOKENS_")
+-            || k.starts_with("CELL_")
+-            || k == "RAYON_NUM_THREADS"
+-            || k == "LD_PRELOAD"
+-        {
+-            m.insert(k, json!(v));
++fn merge(mut a: Value, b: &Value) -> Value {
++    if let (Some(a), Some(b)) = (a.as_object_mut(), b.as_object()) {
++        for (k, v) in b {
++            a.insert(k.clone(), v.clone());
+         }
+     }
++    a
++}
++
++/// The cache counters of the window: for `hits`, the one cache before and after;
++/// for `insert` and `replay`, whose every pass has a fresh cache, the sum over the
++/// passes (from zero), with the size of the last pass's cache.
++fn segcache_json(
++    spec: &CellSpec,
++    budget: usize,
++    results: &[PassResult],
++    st0: Option<SegmentCacheStats>,
++    st1: Option<SegmentCacheStats>,
++) -> Value {
++    if spec.op == Mode::Split {
++        return Value::Null;
++    }
++    let (before, after) = match (st0, st1) {
++        (Some(a), Some(b)) => (a, b),
++        _ => {
++            let last = results.last().cloned().unwrap_or_default();
++            let sum = |f: fn(&PassResult) -> u64| results.iter().map(f).sum::<u64>();
++            (
++                SegmentCacheStats {
++                    max_bytes: budget,
++                    ..SegmentCacheStats::default()
++                },
++                SegmentCacheStats {
++                    hits: sum(|r| r.hits),
++                    misses: sum(|r| r.misses),
++                    hit_bytes: sum(|r| r.hit_bytes),
++                    miss_bytes: sum(|r| r.miss_bytes),
++                    entries: last.entries as usize,
++                    bytes: last.cache_bytes as usize,
++                    max_bytes: budget,
++                },
++            )
++        }
++    };
++    let (h, m) = (after.hits - before.hits, after.misses - before.misses);
++    let (hb, mb) = (
++        after.hit_bytes - before.hit_bytes,
++        after.miss_bytes - before.miss_bytes,
++    );
++    let rate = |a: u64, b: u64| {
++        if a + b > 0 {
++            json!(a as f64 / (a + b) as f64)
++        } else {
++            Value::Null
++        }
++    };
++    json!({
++        "before": stats_json(&before), "after": stats_json(&after),
++        "delta": {"hits": h, "misses": m, "hit_bytes": hb, "miss_bytes": mb,
++                  "hit_rate": rate(h, m), "byte_hit_rate": rate(hb, mb),
++                  "entries": after.entries, "bytes": after.bytes, "max_bytes": after.max_bytes},
++        "counted": if spec.op == Mode::Hits { "the cache before and after the window" }
++                   else { "a fresh cache every iteration: the sum over the iterations" },
++    })
++}
++
++fn env_json() -> Value {
++    let mut m = Map::new();
++    for k in FASTOKENS_VARS
++        .iter()
++        .copied()
++        .chain(["LD_PRELOAD", "CELL_GO_WAIT_S", "CELL_DRAIN_S"])
++    {
++        m.insert(
++            k.to_string(),
++            std::env::var(k).map_or(Value::Null, |v| json!(v)),
++        );
++    }
+     Value::Object(m)
+ }
+ 
+-fn build_facts() -> Value {
++fn loaded_facts() -> Value {
+     let exe = std::env::current_exe().ok();
+     json!({
+-        "commit": option_env!("SEGCELLS_BUILD_COMMIT"),
+-        "exe": exe.as_ref().map(|p| p.display().to_string()),
+-        "exe_sha256": exe.as_ref().and_then(|p| file_sha256(p).ok()),
++        "machine": machine(),
++        "build": format!("segcells {}", option_env!("SEGCELLS_BUILD_COMMIT").unwrap_or("(unknown commit)")),
++        "binary": exe.as_ref().map(|p| p.display().to_string()),
++        "binary_sha256": exe.as_ref().and_then(|p| file_sha256(p).ok()),
++        "python": Value::Null,
+         "fastokens_version": env!("CARGO_PKG_VERSION"),
+-        "arch": std::env::consts::ARCH,
+     })
+ }
+ 
+@@ -1234,7 +1604,7 @@ impl Sha256 {
+     }
+ }
+ 
+-// ── BLAKE2b with an 8-byte digest (RFC 7693), as hashlib.blake2b(digest_size=8) ──
++// ── BLAKE2b (RFC 7693), unkeyed, as hashlib.blake2b(digest_size=N) ───
+ 
+ const B2_IV: [u64; 8] = [
+     0x6a09e667f3bcc908,
+@@ -1262,58 +1632,93 @@ const B2_SIGMA: [[usize; 16]; 12] = [
+     [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+ ];
+ 
+-fn b2_compress(h: &mut [u64; 8], block: &[u8; 128], t: u128, last: bool) {
+-    let mut m = [0u64; 16];
+-    for (i, x) in m.iter_mut().enumerate() {
+-        *x = u64::from_le_bytes(block[8 * i..8 * i + 8].try_into().unwrap());
+-    }
+-    let mut v = [0u64; 16];
+-    v[..8].copy_from_slice(h);
+-    v[8..].copy_from_slice(&B2_IV);
+-    v[12] ^= t as u64;
+-    v[13] ^= (t >> 64) as u64;
+-    if last {
+-        v[14] = !v[14];
+-    }
+-    fn g(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize, x: u64, y: u64) {
+-        v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
+-        v[d] = (v[d] ^ v[a]).rotate_right(32);
+-        v[c] = v[c].wrapping_add(v[d]);
+-        v[b] = (v[b] ^ v[c]).rotate_right(24);
+-        v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
+-        v[d] = (v[d] ^ v[a]).rotate_right(16);
+-        v[c] = v[c].wrapping_add(v[d]);
+-        v[b] = (v[b] ^ v[c]).rotate_right(63);
++struct Blake2b {
++    h: [u64; 8],
++    t: u128,
++    buf: [u8; 128],
++    n: usize,
++    out: usize,
++}
++
++impl Blake2b {
++    fn new(out: usize) -> Self {
++        assert!((1..=64).contains(&out));
++        let mut h = B2_IV;
++        h[0] ^= 0x0101_0000 ^ out as u64;
++        Self {
++            h,
++            t: 0,
++            buf: [0; 128],
++            n: 0,
++            out,
++        }
+     }
+-    for s in &B2_SIGMA {
+-        g(&mut v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
+-        g(&mut v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
+-        g(&mut v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
+-        g(&mut v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
+-        g(&mut v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
+-        g(&mut v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
+-        g(&mut v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
+-        g(&mut v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
++
++    fn compress(h: &mut [u64; 8], block: &[u8; 128], t: u128, last: bool) {
++        let mut m = [0u64; 16];
++        for (i, x) in m.iter_mut().enumerate() {
++            *x = u64::from_le_bytes(block[8 * i..8 * i + 8].try_into().unwrap());
++        }
++        let mut v = [0u64; 16];
++        v[..8].copy_from_slice(h);
++        v[8..].copy_from_slice(&B2_IV);
++        v[12] ^= t as u64;
++        v[13] ^= (t >> 64) as u64;
++        if last {
++            v[14] = !v[14];
++        }
++        fn g(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize, x: u64, y: u64) {
++            v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
++            v[d] = (v[d] ^ v[a]).rotate_right(32);
++            v[c] = v[c].wrapping_add(v[d]);
++            v[b] = (v[b] ^ v[c]).rotate_right(24);
++            v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
++            v[d] = (v[d] ^ v[a]).rotate_right(16);
++            v[c] = v[c].wrapping_add(v[d]);
++            v[b] = (v[b] ^ v[c]).rotate_right(63);
++        }
++        for s in &B2_SIGMA {
++            g(&mut v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
++            g(&mut v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
++            g(&mut v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
++            g(&mut v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
++            g(&mut v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
++            g(&mut v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
++            g(&mut v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
++            g(&mut v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
++        }
++        for i in 0..8 {
++            h[i] ^= v[i] ^ v[i + 8];
++        }
+     }
+-    for i in 0..8 {
+-        h[i] ^= v[i] ^ v[i + 8];
++
++    fn update(&mut self, mut data: &[u8]) {
++        while !data.is_empty() {
++            // A full buffer is compressed only once more data follows: the last
++            // block must be compressed as the last.
++            if self.n == 128 {
++                self.t += 128;
++                let b = self.buf;
++                Self::compress(&mut self.h, &b, self.t, false);
++                self.n = 0;
++            }
++            let take = (128 - self.n).min(data.len());
++            self.buf[self.n..self.n + take].copy_from_slice(&data[..take]);
++            self.n += take;
++            data = &data[take..];
++        }
+     }
+-}
+ 
+-fn blake2b8(data: &[u8]) -> [u8; 8] {
+-    const OUT: u64 = 8;
+-    let mut h = B2_IV;
+-    h[0] ^= 0x0101_0000 ^ OUT;
+-    let mut t: u128 = 0;
+-    let mut rest = data;
+-    while rest.len() > 128 {
+-        t += 128;
+-        b2_compress(&mut h, rest[..128].try_into().unwrap(), t, false);
+-        rest = &rest[128..];
++    fn finish(mut self) -> Vec<u8> {
++        self.t += self.n as u128;
++        self.buf[self.n..].fill(0);
++        let b = self.buf;
++        Self::compress(&mut self.h, &b, self.t, true);
++        let mut out = Vec::with_capacity(64);
++        for x in self.h {
++            out.extend_from_slice(&x.to_le_bytes());
++        }
++        out.truncate(self.out);
++        out
+     }
+-    let mut last = [0u8; 128];
+-    last[..rest.len()].copy_from_slice(rest);
+-    t += rest.len() as u128;
+-    b2_compress(&mut h, &last, t, true);
+-    h[0].to_le_bytes()
+ }
+-- 
+2.54.0 (Apple Git-157)
+

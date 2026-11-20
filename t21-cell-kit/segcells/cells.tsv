@@ -1,0 +1,6 @@
+id	type	args	cell	config	input	pool	spin_us	op	target	role
+E-insert.seg-on512	bin	-	E-insert	seg-on512	prod-segments	off		insert	E	dominant
+B-split.seg-off	bin	-	B-split	seg-off	prod	off		split	B	dominant
+C-hits.seg-on512	bin	-	C-hits	seg-on512	prod	off		hits	C	dominant
+A-result.seg-off	bin	-	A-result	seg-off	prod	off		result	A	dominant
+D-tokenize.seg-off	bin	-	D-tokenize	seg-off	prod	off		tokenize	D	dominant
