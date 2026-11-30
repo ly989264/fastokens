@@ -1,0 +1,2 @@
+id	type	args	cell	config	input	pool	spin_us	op	target	role
+A-result.seg-off-t46	bin	-	A-result	seg-off-t46	prod	off		result	A	dominant

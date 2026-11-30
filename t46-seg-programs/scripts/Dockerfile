@@ -1,4 +1,4 @@
-# Build image of the four programs: manylinux_2_28 + Rust 1.98.1 + maturin 1.15.0.
+# Build image of the six programs: manylinux_2_28 + Rust 1.98.1 + maturin 1.15.0.
 # The same base images (pinned by digest) and tool versions the delivered binaries were built with.
 #
 #   docker build --platform linux/arm64 --build-arg BASE=quay.io/pypa/manylinux_2_28_aarch64@sha256:a3e02308c822fb6ce0d12248b0c941817ba5e1a1bc9e7bb5929f29c50eaa40a9 -t t46-build:aarch64 scripts

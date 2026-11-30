@@ -9,7 +9,7 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 IMAGE=${IMAGE_AARCH64:-t46-build:aarch64}
 VOL=${CARGO_REGISTRY_VOLUME:-t46-cargo-registry}
-for prog in b-split d-tokenize d-prod f-main; do
+for prog in b-split d-tokenize a-result c-hits d-prod f-main; do
   echo "== $prog"
   docker run --rm --platform linux/arm64 -e CARGO_NET_RETRY="${CARGO_NET_RETRY:-10}" \
     -v "$ROOT/$prog/src:/src:ro" -v "$VOL:/opt/cargo/registry" \

@@ -1,9 +1,9 @@
 #!/bin/bash
 # Build one program for one architecture in the build image (scripts/Dockerfile): Rust 1.98.1,
 # release profile with line tables, not stripped, offline (crates from fetch_crates.sh).
-#   scripts/build_prog.sh <b-split|d-tokenize|d-prod|f-main> <aarch64|x86_64> [prune-lock]
+#   scripts/build_prog.sh <b-split|d-tokenize|a-result|c-hits|d-prod|f-main> <aarch64|x86_64> [prune-lock]
 # Outputs:
-#   b-split, d-tokenize: <prog>/bin/<arch>/<prog> (+ .sha256, BUILD_ID.txt)
+#   b-split, d-tokenize, a-result, c-hits: <prog>/bin/<arch>/<prog> (+ .sha256, BUILD_ID.txt)
 #   d-prod, f-main:      <prog>/lib/<arch>/_native.abi3.so (+ .sha256, BUILD_ID.txt), taken from the
 #                        abi3-py39 wheel maturin builds
 #   all:                 <prog>/segcells/<arch>/segcells (+ .sha256), the entry capture_cells.sh runs:
@@ -26,7 +26,7 @@ case $ARCH in
            BASE=quay.io/pypa/manylinux_2_28_x86_64@sha256:7e41b1c7fd64dfc69703a1124b43c404382973ee06ec5d764b85c34d2221fded;;
   *) echo "arch must be aarch64 or x86_64" >&2; exit 2;;
 esac
-case $PROG in b-split|d-tokenize) KIND=bin;; d-prod|f-main) KIND=py;; *) echo "program must be b-split, d-tokenize, d-prod or f-main" >&2; exit 2;; esac
+case $PROG in b-split|d-tokenize|a-result|c-hits) KIND=bin;; d-prod|f-main) KIND=py;; *) echo "program must be b-split, d-tokenize, a-result, c-hits, d-prod or f-main" >&2; exit 2;; esac
 REG=${CARGO_REGISTRY_VOLUME:-t46-cargo-registry}
 TGT=${TARGET_VOLUME_PREFIX:-t46-target}-$PROG-$ARCH
 LOCK=--locked; [ "$MODE" = prune-lock ] && LOCK=

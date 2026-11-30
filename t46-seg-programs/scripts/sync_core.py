@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Regenerate <prog>/src/core of the four programs from core-master.
+"""Regenerate <prog>/src/core of the six programs from core-master.
 
-  python3 scripts/sync_core.py [--check] [PROG ...]      (default: all four)
+  python3 scripts/sync_core.py [--check] [PROG ...]      (default: all six)
 
 core-master is the library every program copies. Each program's src/core is core-master with
 the benchmark hooks in src/lib.rs that the program's driver does not call removed:
@@ -10,6 +10,12 @@ the benchmark hooks in src/lib.rs that the program's driver does not call remove
   d-tokenize  keeps __bench_identity_segments and __bench_scan_text_segment
   d-prod      keeps neither (the Python binding calls the public API)
   f-main      keeps neither
+  a-result    keeps __bench_identity_segments; adds core-extra/a-result/post_processors.bench.rs
+              (the A-result hook, appended to src/post_processors.rs) and its re-export in src/lib.rs
+  c-hits      keeps __bench_identity_segments; adds core-extra/c-hits/segment_cache.rs (the segment
+              cache, cut to the hit path) and its module and re-exports in src/lib.rs
+
+Edit the shared library in core-master/ and the code only a-result or c-hits has in core-extra/.
 
 --check only compares and exits 1 when a program's src/core differs from what core-master gives.
 """
@@ -31,6 +37,27 @@ KEEP = {
     'd-tokenize': {'__bench_identity_segments', '__bench_scan_text_segment'},
     'd-prod': set(),
     'f-main': set(),
+    'a-result': {'__bench_identity_segments'},
+    'c-hits': {'__bench_identity_segments'},
+}
+# lib.rs lines the extra code needs: (text in core-master, replacement)
+LIB_EXTRA = {
+    'a-result': ('pub mod tiktoken;\n', '''pub mod tiktoken;
+
+#[doc(hidden)]
+pub use self::post_processors::bench::__bench_result_arrays;
+'''),
+    'c-hits': ('pub mod pre_tokenizers;\npub mod tiktoken;\n', '''pub mod pre_tokenizers;
+mod segment_cache;
+pub mod tiktoken;
+
+pub use self::segment_cache::SegmentCacheStats;
+#[doc(hidden)]
+pub use self::segment_cache::bench::{
+    __bench_segcache_hit, __bench_segcache_insert, __bench_segcache_key, __bench_segcache_new,
+    __bench_segcache_stats, BenchSegmentCache,
+};
+'''),
 }
 
 
@@ -57,8 +84,25 @@ def build(prog, out):
     lib = os.path.join(out, 'src', 'lib.rs')
     with open(lib) as f:
         text = f.read()
+    text = strip_hooks(text, KEEP[prog])
+    if prog in LIB_EXTRA:
+        old, new = LIB_EXTRA[prog]
+        if text.count(old) != 1:
+            raise SystemExit(f'core-master/src/lib.rs: expected one {old!r}')
+        text = text.replace(old, new)
     with open(lib, 'w') as f:
-        f.write(strip_hooks(text, KEEP[prog]))
+        f.write(text)
+    extra = os.path.join(ROOT, 'core-extra', prog)
+    if prog == 'a-result':
+        pp = os.path.join(out, 'src', 'post_processors.rs')
+        with open(pp) as f:
+            base = f.read()
+        with open(os.path.join(extra, 'post_processors.bench.rs')) as f:
+            block = f.read()
+        with open(pp, 'w') as f:
+            f.write(base.rstrip('\n') + '\n\n' + block)
+    elif prog == 'c-hits':
+        shutil.copyfile(os.path.join(extra, 'segment_cache.rs'), os.path.join(out, 'src', 'segment_cache.rs'))
 
 
 def same_tree(a, b):
