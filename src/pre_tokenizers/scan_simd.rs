@@ -3986,11 +3986,11 @@ mod avx512 {
 
 // ── aarch64 kernel choice ────────────────────────────────────────────────────
 
-/// Which classify kernels run on aarch64: SVE on CPUs that have it, else NEON.
-/// The SVE2 kernels ([`sve::v2`]) run only when asked for: a benchmark names the
-/// kernel in `FASTOKENS_SIMD` (`neon`, `sve` or `sve2`, read once, at the first
-/// classify) or switches with [`__bench_set_simd`]. A kernel the CPU cannot run is
-/// never picked; asking for one leaves the default.
+/// Which SIMD kernels run on aarch64 (used by both the B-segment Teddy
+/// prefilter and the D-segment classify kernels): SVE2 on CPUs that have it,
+/// else SVE, else NEON. `FASTOKENS_SIMD` (`neon`, `sve` or `sve2`, read once)
+/// or [`__bench_set_simd`] overrides the choice for benchmarking; a kernel the
+/// CPU cannot run is never picked.
 #[cfg(target_arch = "aarch64")]
 pub(crate) mod simd {
     use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
@@ -4038,11 +4038,13 @@ pub(crate) mod simd {
     }
 
     /// The kernel for request `name` on a CPU with or without SVE / SVE2: the one
-    /// named if the CPU has it, else the default (SVE if the CPU has it, else NEON).
+    /// named if the CPU has it, else the default (SVE2 > SVE > NEON).
     pub(crate) fn pick(name: Option<&str>, sve: bool, sve2: bool) -> Kernel {
         match name {
             Some("neon") => Kernel::Neon,
+            Some("sve") if sve => Kernel::Sve,
             Some("sve2") if sve2 => Kernel::Sve2,
+            _ if sve2 => Kernel::Sve2,
             _ if sve => Kernel::Sve,
             _ => Kernel::Neon,
         }
@@ -6241,18 +6243,27 @@ mod tests {
     }
 
     /// `FASTOKENS_SIMD` picks only a kernel the CPU runs; anything else is the
-    /// default, SVE where the CPU has it, else NEON.
+    /// default (SVE2 > SVE > NEON).
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn simd_pick_never_asks_for_a_missing_kernel() {
         use simd::{Kernel, pick};
         for (sve, sve2) in [(false, false), (true, false), (true, true)] {
-            let default = if sve { Kernel::Sve } else { Kernel::Neon };
+            let default = if sve2 {
+                Kernel::Sve2
+            } else if sve {
+                Kernel::Sve
+            } else {
+                Kernel::Neon
+            };
             assert_eq!(pick(None, sve, sve2), default);
             assert_eq!(pick(Some(""), sve, sve2), default);
             assert_eq!(pick(Some("avx2"), sve, sve2), default);
             assert_eq!(pick(Some("neon"), sve, sve2), Kernel::Neon);
-            assert_eq!(pick(Some("sve"), sve, sve2), default);
+            assert_eq!(
+                pick(Some("sve"), sve, sve2),
+                if sve { Kernel::Sve } else { Kernel::Neon }
+            );
             let k = pick(Some("sve2"), sve, sve2);
             assert_eq!(k, if sve2 { Kernel::Sve2 } else { default });
         }

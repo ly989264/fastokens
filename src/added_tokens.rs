@@ -79,6 +79,11 @@ pub struct AddedTokens {
     /// or `[` every ~50 bytes) rarely stops at one that begins no token prefix —
     /// where a first-byte `memchr` would stop and restart at every one.
     teddy: Option<aho_corasick::packed::Searcher>,
+    /// AArch64 SVE / SVE2 Teddy prefilter over [`Self::quad`], selected at
+    /// runtime by `FASTOKENS_SIMD` / CPU feature detection (falls back to
+    /// [`Self::teddy`] when NEON is active or off aarch64).
+    #[cfg(target_arch = "aarch64")]
+    teddy_sve: Option<crate::teddy_sve::TeddySve>,
     /// Mapping from token ID to token content string.
     id_to_content: HashMap<u32, String>,
     /// Reverse mapping: token content string → token ID.
@@ -276,6 +281,9 @@ impl AddedTokens {
             b.build()
         };
 
+        #[cfg(target_arch = "aarch64")]
+        let teddy_sve = crate::teddy_sve::TeddySve::new(&quad);
+
         let ac_scan = large && teddy.is_some();
 
         Ok(Some(Self {
@@ -294,6 +302,8 @@ impl AddedTokens {
             finders,
             prefilter,
             teddy,
+            #[cfg(target_arch = "aarch64")]
+            teddy_sve,
             id_to_content,
             content_to_id,
             special_ids,
@@ -411,6 +421,18 @@ impl AddedTokens {
                 self.hits(input, self.candidates(input.as_bytes(), lo, hi))
             });
             parts.concat()
+        } else if self.use_teddy_sve() {
+            #[cfg(target_arch = "aarch64")]
+            {
+                let ts = self.teddy_sve.as_ref().unwrap();
+                let k = crate::pre_tokenizers::scan_simd::simd::kernel();
+                self.hits(
+                    input,
+                    Self::teddy_sve_candidates(ts, k, input.as_bytes(), 0, n),
+                )
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            unreachable!()
         } else if self.ac_scan {
             // Leftmost-longest non-overlapping matches: the resolution
             // `segments_from_hits` applies (a skipped special still consumes its
@@ -428,6 +450,41 @@ impl AddedTokens {
             return None;
         }
         Some(self.segments_from_hits(input, &hits, skip_special))
+    }
+
+    /// Whether the aarch64 SVE / SVE2 Teddy prefilter is active for this call.
+    #[inline(always)]
+    fn use_teddy_sve(&self) -> bool {
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.teddy_sve.is_some()
+                && crate::pre_tokenizers::scan_simd::simd::kernel()
+                    != crate::pre_tokenizers::scan_simd::simd::Kernel::Neon
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            false
+        }
+    }
+
+    /// AArch64 SVE / SVE2 Teddy candidates in `lo..hi`, ascending.
+    #[cfg(target_arch = "aarch64")]
+    fn teddy_sve_candidates<'h>(
+        t: &'h crate::teddy_sve::TeddySve,
+        k: crate::pre_tokenizers::scan_simd::simd::Kernel,
+        b: &'h [u8],
+        lo: usize,
+        hi: usize,
+    ) -> impl Iterator<Item = usize> + 'h {
+        let hay = &b[..(hi + 3).min(b.len())];
+        let mut from = lo;
+        std::iter::from_fn(move || {
+            // SAFETY: `k` comes from `simd::kernel()`, which never picks SVE /
+            // SVE2 unless the CPU supports it.
+            let pos = unsafe { t.find_in(hay, from, hi, k) }?;
+            from = pos + 1;
+            Some(pos)
+        })
     }
 
     /// The Teddy prefilter's candidates in `lo..hi` (see [`Self::candidates`]), as
@@ -460,6 +517,12 @@ impl AddedTokens {
         lo: usize,
         hi: usize,
     ) -> Box<dyn Iterator<Item = usize> + 'h> {
+        #[cfg(target_arch = "aarch64")]
+        if self.use_teddy_sve() {
+            let ts = self.teddy_sve.as_ref().unwrap();
+            let k = crate::pre_tokenizers::scan_simd::simd::kernel();
+            return Box::new(Self::teddy_sve_candidates(ts, k, b, lo, hi));
+        }
         if let Some(t) = &self.teddy {
             return Box::new(Self::teddy_candidates(t, b, lo, hi));
         }

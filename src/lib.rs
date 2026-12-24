@@ -10,6 +10,8 @@ pub mod post_processors;
 pub mod pre_tokenized;
 pub mod pre_tokenizers;
 mod segment_cache;
+#[cfg(any(target_arch = "aarch64", test))]
+mod teddy_sve;
 pub mod tiktoken;
 
 pub use self::segment_cache::SegmentCacheStats;
