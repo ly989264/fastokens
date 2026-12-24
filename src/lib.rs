@@ -15,6 +15,65 @@ mod teddy_sve;
 pub mod tiktoken;
 
 pub use self::segment_cache::SegmentCacheStats;
+#[cfg(feature = "bench-cells")]
+#[doc(hidden)]
+pub use self::segment_cache::bench::{
+    __bench_segcache_fixed_key, __bench_segcache_get, __bench_segcache_hit,
+    __bench_segcache_insert, __bench_segcache_key, __bench_segcache_new, __bench_segcache_stats,
+    BenchSegmentCache,
+};
+
+#[cfg(feature = "bench-cells")]
+#[doc(hidden)]
+pub use self::post_processors::bench::__bench_result_arrays;
+
+/// Benchmark-only hook for `examples/segcells.rs`: the tokenization of one text
+/// segment between added tokens that an encode's scanner path makes when the
+/// segment is not cached ([`Tokenizer`]'s `scan_text_segment`), appended to
+/// `out`, called through a pointer so that it stays a frame of its own in a
+/// profile. `Ok(false)`: the tokenizer has no scanner, nothing appended. Built
+/// only with the `bench-cells` feature.
+#[cfg(feature = "bench-cells")]
+#[doc(hidden)]
+pub fn __bench_scan_text_segment(
+    tok: &Tokenizer,
+    text: &str,
+    out: &mut Vec<u32>,
+) -> Result<bool, Error> {
+    let Some(kind) = tok.scan_kind else {
+        return Ok(false);
+    };
+    type Scan = for<'t, 's, 'o> fn(
+        &'t Tokenizer,
+        crate::pre_tokenizers::scan::ScanKind,
+        &'s str,
+        &'o mut Vec<u32>,
+    ) -> Result<(), Error>;
+    let f: Scan = Tokenizer::scan_text_segment;
+    std::hint::black_box(f)(tok, kind, text, out)?;
+    Ok(true)
+}
+
+/// Benchmark-only hook for `examples/segcells.rs`: the added-token split of
+/// `input` that the scanner path of an encode makes ([`Tokenizer`]'s
+/// `identity_segments` under [`AddedTokenPolicy::All`], what the Python
+/// `encode` uses), called through a pointer so that it stays a frame of its own
+/// in a profile. `None`: the input must be normalized first; `Some(None)`: the
+/// whole input is one text segment. Built only with the `bench-cells` feature.
+#[cfg(feature = "bench-cells")]
+#[doc(hidden)]
+pub fn __bench_identity_segments<'a>(
+    tok: &Tokenizer,
+    input: &'a str,
+) -> Option<Option<Vec<added_tokens::Segment<'a>>>> {
+    type Split = for<'t, 'i> fn(
+        &'t Tokenizer,
+        &'i str,
+        AddedTokenPolicy,
+    ) -> Option<Option<Vec<added_tokens::Segment<'i>>>>;
+    let f: Split = Tokenizer::identity_segments;
+    std::hint::black_box(f)(tok, input, AddedTokenPolicy::All)
+}
 
 /// Benchmark-only hook: run the hand-written scanner alone (no BPE) over `text`,
 /// returning the pretoken count. Used to measure pure pre-tokenization throughput

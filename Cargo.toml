@@ -24,6 +24,9 @@ default = ["hf-hub"]
 hf-hub = ["dep:hf-hub", "dep:ureq"]
 # Internal: per-span encode diagnostics counters (benchmark harness only).
 diag = []
+# Internal: hooks into the segment cache and the added-token split for
+# examples/segcells.rs (measurement program only, never in a wheel).
+bench-cells = []
 
 [dependencies]
 daachorse = "1.0.0"
@@ -81,3 +84,7 @@ required-features = ["hf-hub"]
 [[example]]
 name = "simple_bench"
 required-features = ["hf-hub"]
+
+[[example]]
+name = "segcells"
+required-features = ["bench-cells"]

@@ -482,3 +482,84 @@ mod tests {
         assert!(!cache.can_cache(512 - ENTRY_OVERHEAD + 1));
     }
 }
+
+/// Benchmark-only hooks for `examples/segcells.rs`, which measures the cache's
+/// insert and lookup paths on their own, with every key and every segment's ids
+/// computed before the measured loop. Built only with the `bench-cells`
+/// feature; not part of the public API. Each hook calls the cache's own
+/// function through a pointer, so that the function stays a frame of its own
+/// in a profile, under the name it has in a wheel.
+#[cfg(feature = "bench-cells")]
+pub(crate) mod bench {
+    use super::{SegmentCache, SegmentCacheStats, hash_bytes};
+    use std::{
+        collections::hash_map::DefaultHasher,
+        hash::{BuildHasher, BuildHasherDefault},
+        hint::black_box,
+    };
+
+    /// A segment cache for the hooks below.
+    pub struct BenchSegmentCache(SegmentCache);
+
+    /// A new, empty cache with a budget of `max_bytes`.
+    pub fn __bench_segcache_new(max_bytes: usize) -> BenchSegmentCache {
+        BenchSegmentCache(SegmentCache::new(max_bytes))
+    }
+
+    /// A key for `text` that is the same in every process: [`hash_bytes`]
+    /// through SipHash with fixed keys, the computation [`SegmentCache::key`]
+    /// makes with its random ones. With these keys a run of inserts puts the
+    /// same entries into the same shards every time.
+    pub fn __bench_segcache_fixed_key(text: &[u8]) -> u64 {
+        BuildHasherDefault::<DefaultHasher>::default().hash_one(hash_bytes(text))
+    }
+
+    /// [`SegmentCache::key`] of `text` in this cache.
+    pub fn __bench_segcache_key(c: &BenchSegmentCache, text: &[u8]) -> u64 {
+        let f: fn(&SegmentCache, &[u8]) -> u64 = SegmentCache::key;
+        black_box(f)(&c.0, text)
+    }
+
+    /// [`SegmentCache::get`] of `text` under `key`; on a hit, appends the ids
+    /// to `out` and returns `true`.
+    pub fn __bench_segcache_get(
+        c: &BenchSegmentCache,
+        key: u64,
+        text: &[u8],
+        out: &mut Vec<u32>,
+    ) -> bool {
+        type Get = fn(&SegmentCache, u64, &[u8]) -> Option<std::sync::Arc<[u32]>>;
+        let f: Get = SegmentCache::get;
+        match black_box(f)(&c.0, key, text) {
+            Some(ids) => {
+                out.extend_from_slice(&ids);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// [`SegmentCache::insert`] of `ids` as the encoding of `text`, under `key`.
+    pub fn __bench_segcache_insert(c: &BenchSegmentCache, key: u64, text: &[u8], ids: &[u32]) {
+        let f: fn(&SegmentCache, u64, &[u8], &[u32]) = SegmentCache::insert;
+        black_box(f)(&c.0, key, text, ids);
+    }
+
+    /// [`SegmentCache::encode`] of `text` into `out` when the segment is
+    /// expected to be cached: a miss tokenizes nothing, inserts nothing and
+    /// returns `false`.
+    pub fn __bench_segcache_hit(c: &BenchSegmentCache, text: &str, out: &mut Vec<u32>) -> bool {
+        fn miss(_: &mut Vec<u32>) -> Result<(), ()> {
+            Err(())
+        }
+        type Tokenize = fn(&mut Vec<u32>) -> Result<(), ()>;
+        let f: fn(&SegmentCache, &str, &mut Vec<u32>, Tokenize) -> Result<(), ()> =
+            SegmentCache::encode;
+        black_box(f)(&c.0, text, out, miss).is_ok()
+    }
+
+    /// The cache's counters and size.
+    pub fn __bench_segcache_stats(c: &BenchSegmentCache) -> SegmentCacheStats {
+        c.0.stats()
+    }
+}
