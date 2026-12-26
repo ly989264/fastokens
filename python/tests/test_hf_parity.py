@@ -231,6 +231,59 @@ def test_template_type_ids_match_hf():
         ), text
 
 
+def template(*pieces):
+    """A template of `(piece, type id)`s, "A" being the encoded text."""
+    single = [
+        {"Sequence": {"id": "A", "type_id": type_id}}
+        if piece == "A"
+        else {"SpecialToken": {"id": piece, "type_id": type_id}}
+        for piece, type_id in pieces
+    ]
+    return {**json.loads(tokenizer_json())["post_processor"], "single": single}
+
+
+BYTE_LEVEL = {"type": "ByteLevel", "add_prefix_space": True, "trim_offsets": True, "use_regex": True}
+BOTH = (False, True)
+SIDE_ARRAY_CASES = {
+    "none": (None, BOTH),
+    "byte_level": (BYTE_LEVEL, BOTH),
+    "bos": (template(("<s>", 0), ("A", 0)), BOTH),
+    "sequence": (
+        {"type": "Sequence", "processors": [BYTE_LEVEL, template(("<s>", 0), ("A", 0))]},
+        BOTH,
+    ),
+    "typed_eos": (template(("<s>", 0), ("A", 0), ("</s>", 1)), BOTH),
+    "typed_bos": (template(("<s>", 2), ("A", 0), ("</s>", 0)), BOTH),
+    # Without special tokens, HF still applies the template's text pieces; fastokens
+    # skips the post-processor.
+    "typed_text": (template(("<s>", 0), ("A", 1)), (True,)),
+    "text_twice": (template(("A", 0), ("</s>", 0), ("A", 3)), (True,)),
+}
+
+
+@pytest.mark.parametrize("setting", ["plain", "truncated", "padded_right", "padded_left"])
+@pytest.mark.parametrize("case", SIDE_ARRAY_CASES)
+def test_side_arrays_match_hf(case, setting):
+    post_processor, adds = SIDE_ARRAY_CASES[case]
+    config = with_config(post_processor=post_processor)
+    ours, hf = Tokenizer.from_json_str(config), hf_tokenizers.Tokenizer.from_str(config)
+    for tok in (ours, hf):
+        if setting == "truncated":
+            tok.enable_truncation(5)
+        elif setting != "plain":
+            direction = setting.removeprefix("padded_")
+            tok.enable_padding(direction=direction, pad_id=PAD, pad_type_id=4, pad_token="<pad>")
+    names = FIELDS + ("special_tokens_mask",)
+    for add in adds:
+        for text in TEXTS:
+            assert fields(ours.encode(text, add_special_tokens=add), names) == fields(
+                hf.encode(text, add_special_tokens=add), names
+            ), text
+        got = ours.encode_batch(TEXTS, add_special_tokens=add)
+        want = hf.encode_batch(TEXTS, add_special_tokens=add)
+        assert [fields(e, names) for e in got] == [fields(e, names) for e in want]
+
+
 def test_only_second_truncation_matches_hf(pair):
     """With one sequence, HF only fails when `only_second` must truncate."""
     for tok in pair:

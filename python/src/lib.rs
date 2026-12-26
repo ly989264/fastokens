@@ -4,7 +4,7 @@ use std::sync::RwLock;
 use fastokens::json_structs::{
     Direction, PaddingConfig, PaddingStrategy, TruncationConfig, TruncationStrategy,
 };
-use fastokens::post_processors::{Encoding, ProcessedEncoding};
+use fastokens::post_processors::Encoding;
 use pyo3::exceptions::{PyNotImplementedError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
@@ -526,17 +526,6 @@ impl EncodingData {
         }
     }
 
-    /// The encoding of post-processed ids. Side arrays holding only their
-    /// defaults (no template tokens, type 0 throughout) stay `None`.
-    fn from_processed(processed: ProcessedEncoding) -> Self {
-        let nondefault = |v: Vec<u32>| v.iter().any(|&x| x != 0).then_some(v);
-        Self {
-            type_ids: nondefault(processed.type_ids),
-            special_tokens_mask: nondefault(processed.special_tokens_mask),
-            ..Self::make(processed.ids, None)
-        }
-    }
-
     fn attention_mask_vec(&self) -> Cow<'_, [u32]> {
         self.attention_mask
             .as_deref()
@@ -665,6 +654,57 @@ impl EncodingData {
             self._sequence_ids.as_mut().expect("materialized"),
             self._word_ids.as_mut().expect("materialized"),
         )
+    }
+}
+
+/// Append `n` times `value` to `side`, a side array of `ids` (which the caller then
+/// extends), leaving it `None` while it would hold only zeros.
+fn extend_side(side: &mut Option<Vec<u32>>, ids: &Vec<u32>, n: usize, value: u32) {
+    if n > 0 && (value != 0 || side.is_some()) {
+        let side = explicit_side(side, ids);
+        side.resize(side.len() + n, value);
+    }
+}
+
+/// `side`, turned into explicit zeros if it is `None`, with the capacity of `ids`.
+fn explicit_side<'a>(side: &'a mut Option<Vec<u32>>, ids: &Vec<u32>) -> &'a mut Vec<u32> {
+    side.get_or_insert_with(|| {
+        let mut zeros = Vec::with_capacity(ids.capacity());
+        zeros.resize(ids.len(), 0);
+        zeros
+    })
+}
+
+/// Post-processing gives the same side arrays as for a
+/// [`ProcessedEncoding`](fastokens::post_processors::ProcessedEncoding), but
+/// allocates one only once a template gives some token a nonzero value.
+impl Encoding for EncodingData {
+    fn from_ids(ids: Vec<u32>) -> Self {
+        Self::make(ids, None)
+    }
+    fn ids(&self) -> &[u32] {
+        &self.ids
+    }
+    fn with_capacity(n: usize) -> Self {
+        Self::make(Vec::with_capacity(n), None)
+    }
+    /// `seq` keeps its special-tokens mask; its tokens all get `type_id`.
+    fn extend_sequence(&mut self, seq: &Self, type_id: u32) {
+        let n = seq.ids.len();
+        extend_side(&mut self.type_ids, &self.ids, n, type_id);
+        match &seq.special_tokens_mask {
+            Some(mask) => {
+                explicit_side(&mut self.special_tokens_mask, &self.ids).extend_from_slice(mask);
+            }
+            None => extend_side(&mut self.special_tokens_mask, &self.ids, n, 0),
+        }
+        self.ids.extend_from_slice(&seq.ids);
+    }
+    /// Inserted special tokens are marked 1 in the special-tokens mask.
+    fn extend_special(&mut self, ids: &[u32], type_id: u32) {
+        extend_side(&mut self.type_ids, &self.ids, ids.len(), type_id);
+        extend_side(&mut self.special_tokens_mask, &self.ids, ids.len(), 1);
+        self.ids.extend_from_slice(ids);
     }
 }
 
@@ -938,14 +978,13 @@ impl PyEncoding {
 // Padding
 // ---------------------------------------------------------------------------
 
-/// An encoding of `processed`, padded as `pad` says for a batch whose longest
-/// encoding has `longest` tokens.
+/// `enc`, padded as `pad` says for a batch whose longest encoding has `longest`
+/// tokens.
 fn build_encoding(
-    processed: ProcessedEncoding,
+    mut enc: EncodingData,
     pad: Option<&PaddingConfig>,
     longest: usize,
 ) -> EncodingData {
-    let mut enc = EncodingData::from_processed(processed);
     if let Some(p) = pad {
         enc.pad_to(p.target(longest), p.direction, p.pad_id, p.pad_type_id);
     }
@@ -1017,7 +1056,7 @@ fn tokenizer_options(
 
 impl TokenizerState {
     /// An encoding of one input, padded on its own.
-    fn single_encoding(&self, processed: ProcessedEncoding) -> EncodingData {
+    fn single_encoding(&self, processed: EncodingData) -> EncodingData {
         let n = processed.ids.len();
         build_encoding(processed, self.inner.padding(), n)
     }
@@ -1113,11 +1152,7 @@ impl PyTokenizer {
     }
 
     /// Pad `processed` on its own and wrap it as a Python `Encoding`.
-    fn single_encoding(
-        &self,
-        py: Python<'_>,
-        processed: ProcessedEncoding,
-    ) -> PyResult<Py<PyEncoding>> {
+    fn single_encoding(&self, py: Python<'_>, processed: EncodingData) -> PyResult<Py<PyEncoding>> {
         self.ensure_id_objects(py)?;
         let data = self.read().single_encoding(processed);
         // A long result's list is built now, while the pool is still warm from
@@ -1666,7 +1701,7 @@ impl PyTokenizer {
         let (batch, padding) = py
             .allow_threads(|| {
                 let state = self.read();
-                let batch: Vec<ProcessedEncoding> = state
+                let batch: Vec<EncodingData> = state
                     .inner
                     .encode_batch_unpadded(&texts, add_special_tokens, policy)
                     .map_err(|e| e.to_string())?;
@@ -1818,12 +1853,9 @@ impl PyTokenizer {
         let processed = self
             .read()
             .inner
-            .post_process(ProcessedEncoding::from_ids(ids), true);
+            .post_process(EncodingData::from_ids(ids), true);
         self.ensure_id_objects(py)?;
-        Py::new(
-            py,
-            PyEncoding::from(EncodingData::from_processed(processed)),
-        )
+        Py::new(py, PyEncoding::from(processed))
     }
 
     /// Return the number of special tokens added for a single or pair sequence.
@@ -1987,6 +2019,9 @@ impl PyTokenizer {
 
 #[cfg(test)]
 mod tests {
+    use fastokens::post_processors::{PostProcessor, ProcessedEncoding};
+    use serde_json::json;
+
     use super::*;
 
     /// `PyEncoding::pad` correctly fills `type_ids` with `pad_type_id` for
@@ -2018,15 +2053,78 @@ mod tests {
             pad_type_id: 1,
             pad_token: "[PAD]".to_string(),
         };
-        let enc = build_encoding(
-            ProcessedEncoding::from_ids(vec![10u32, 20, 30]),
-            Some(&pad),
-            5,
-        );
+        let enc = build_encoding(EncodingData::from_ids(vec![10u32, 20, 30]), Some(&pad), 5);
 
         assert_eq!(enc.ids, vec![10u32, 20, 30, 0, 0]);
         assert_eq!(*enc.attention_mask_vec(), [1u32, 1, 1, 0, 0]);
         assert_eq!(*enc.type_ids_vec(), [0u32, 0, 0, 1, 1]);
+    }
+
+    /// Post-processing into an [`EncodingData`] agrees with the metadata of a
+    /// [`ProcessedEncoding`], and a side array holding only zeros stays `None`.
+    #[test]
+    fn post_processing_leaves_default_side_arrays_unallocated() {
+        let special =
+            |id: &str, type_id: u32| json!({"SpecialToken": {"id": id, "type_id": type_id}});
+        let a = |type_id: u32| json!({"Sequence": {"id": "A", "type_id": type_id}});
+        let template = |single: Vec<Value>| {
+            json!({
+                "type": "TemplateProcessing",
+                "single": single,
+                "pair": [],
+                "special_tokens": {
+                    "<s>": {"id": "<s>", "ids": [1]},
+                    "</s>": {"id": "</s>", "ids": [2, 3]},
+                    "<none>": {"id": "<none>", "ids": []},
+                },
+            })
+        };
+        let sequence =
+            |processors: Vec<Value>| json!({"type": "Sequence", "processors": processors});
+        let byte_level =
+            json!({"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true});
+        for config in [
+            byte_level.clone(),
+            sequence(vec![]),
+            template(vec![]),
+            template(vec![a(0)]),
+            template(vec![a(1)]),
+            template(vec![special("<none>", 1), a(0)]),
+            template(vec![special("<s>", 0), a(0)]),
+            template(vec![special("<s>", 0), a(0), special("</s>", 0)]),
+            template(vec![special("<s>", 0), a(0), special("</s>", 1)]),
+            template(vec![special("<s>", 1), a(0)]),
+            template(vec![special("<s>", 0), a(2)]),
+            template(vec![a(0), special("</s>", 0), a(1)]),
+            sequence(vec![byte_level, template(vec![special("<s>", 0), a(0)])]),
+            sequence(vec![
+                template(vec![special("<s>", 1), a(1)]),
+                template(vec![a(0), special("</s>", 0)]),
+            ]),
+            sequence(vec![
+                template(vec![special("<s>", 1), a(1)]),
+                template(vec![]),
+            ]),
+        ] {
+            let pp = PostProcessor::from_config(serde_json::from_value(config.clone()).unwrap());
+            let pp = pp.unwrap();
+            for ids in [vec![], vec![10u32, 20, 30]] {
+                for add_special_tokens in [false, true] {
+                    let want = ProcessedEncoding::from_ids(ids.clone());
+                    let want = pp.post_process_single(want, add_special_tokens);
+                    let got = EncodingData::from_ids(ids.clone());
+                    let got = pp.post_process_single(got, add_special_tokens);
+                    let nonzero = |v: Vec<u32>| v.iter().any(|&x| x != 0).then_some(v);
+                    assert_eq!(got.ids, want.ids, "{config}");
+                    assert_eq!(got.type_ids, nonzero(want.type_ids), "{config}");
+                    assert_eq!(
+                        got.special_tokens_mask,
+                        nonzero(want.special_tokens_mask),
+                        "{config}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -2039,11 +2137,7 @@ mod tests {
             pad_type_id: 7,
             pad_token: "[PAD]".to_string(),
         };
-        let enc = build_encoding(
-            ProcessedEncoding::from_ids(vec![10u32, 20, 30]),
-            Some(&pad),
-            5,
-        );
+        let enc = build_encoding(EncodingData::from_ids(vec![10u32, 20, 30]), Some(&pad), 5);
 
         assert_eq!(enc.ids, vec![0u32, 0, 10, 20, 30]);
         assert_eq!(*enc.attention_mask_vec(), [0u32, 0, 1, 1, 1]);
